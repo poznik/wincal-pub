@@ -1,0 +1,868 @@
+"""Проверка интерфейса WinCal без сети, профиля Windows и реальных календарей."""
+import datetime as dt
+from pathlib import Path
+import unittest
+
+from playwright.sync_api import expect, sync_playwright
+
+
+PAGE = Path(__file__).resolve().parents[2] / "src/WinCal/wwwroot/index.html"
+CALENDAR = dict(id="exchange:test", group="Exchange", name="Тест", color="#248be7")
+HOME = dict(id="icloud:home", group="iCloud", name="Дом", color="#df6123", canCreate=False)
+MEETING = dict(id="a", calendarId=CALENDAR["id"], subject="Совещание",
+               startLocal="2026-12-21T10:00:00", endLocal="2026-12-21T11:00:00",
+               joinUrl="https://example.com/old", response="noreply", canRespond=True)
+
+
+class DayTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        cls.browser = pw.chromium.launch(headless=True)
+        cls.addClassCleanup(cls.browser.close)
+
+    def setUp(self):
+        page = self.browser.new_page(offline=True, locale="ru-RU", timezone_id="Etc/GMT-4")
+        self.addCleanup(page.close)
+        self.page = page
+        self.el = page.locator
+        page.set_default_timeout(3000)
+        self.errors = []
+        page.on("pageerror", lambda error: self.errors.append(str(error)))
+        now = dt.datetime.fromisoformat("2026-12-21T10:02:00+04:00")
+        page.clock.install(time=now - dt.timedelta(minutes=1))
+        page.clock.pause_at(now)
+        page.add_init_script("""
+            window.sent = [];
+            window.chrome = window.chrome || {};
+            window.chrome.webview = {
+                postMessage(m) { window.sent.push(m) },
+                addEventListener(type, cb) {
+                    window.receive = (type, payload) => cb({data: {type, payload}})
+                }
+            };
+        """)
+        page.goto(PAGE.as_uri())
+        self.state(MEETING)
+
+    def tearDown(self):
+        self.assertEqual([], self.errors)
+
+    def receive(self, kind, payload):
+        self.page.evaluate("([type, data]) => receive(type, data)", [kind, payload])
+
+    def state(self, *events):
+        self.receive("state", dict(events=events, calendars=[CALENDAR]))
+
+    def sent(self, kind):
+        return self.page.evaluate("t => sent.filter(m => m.type === t).map(m => m.payload)", kind)
+
+    def next_day(self):
+        self.el("#grid-next").click()
+
+    def new_event(self):
+        self.el("#new-event").click()
+        self.el("#new-subject").fill("Черновик")
+
+    def test_calendar_order_changes_columns_and_survives_reload(self):
+        home = dict(MEETING, id="b", calendarId=HOME["id"], startLocal="2026-12-21T10:30")
+        snapshot = dict(calendars=[CALENDAR, HOME], events=[MEETING, home])
+        self.receive("state", snapshot)
+        work_box = self.el('#events [data-id="a"]')
+        home_box = self.el('#events [data-id="b"]')
+        self.assertLess(work_box.bounding_box()["x"], home_box.bounding_box()["x"])
+
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=order]").press("Enter")
+        mode = self.el("#calendar-order-mode")
+        self.assertEqual("time", mode.input_value())
+        mode.select_option("calendar")
+        rows = self.el("#calendar-order li")
+        self.assertTrue(rows.first.locator("[data-step='-1']").is_disabled())
+        rows.last.locator("[data-step='-1']").press("Space")
+        self.assertIn("Дом", rows.first.inner_text())
+        self.assertTrue(rows.first.locator("button:focus").count())
+        self.assertLess(home_box.bounding_box()["x"], work_box.bounding_box()["x"])
+        mode.select_option("time")
+        self.assertLess(work_box.bounding_box()["x"], home_box.bounding_box()["x"])
+        mode.select_option("calendar")
+        self.el("#acc-cancel").click()
+        self.assertFalse(self.sent("saveAccounts"))
+        self.el("[data-view=monitor]").click()
+        saved = self.sent("saveSettings")[-1]
+        self.assertEqual([HOME["id"], CALENDAR["id"]], saved["calendarOrder"])
+        self.page.reload()
+        self.receive("settings", saved)
+        self.receive("state", snapshot)
+        self.assertTrue(self.el("#monitor-strip").is_visible())
+        self.assertLess(home_box.bounding_box()["x"], work_box.bounding_box()["x"])
+        self.assertFalse(self.sent("saveSettings"))
+
+    def test_calendar_columns_handle_chains_same_calendar_and_touching_edges(self):
+        extra = dict(HOME, id="icloud:extra", name="Спорт")
+
+        def block(key, cal, start, end):
+            return dict(MEETING, id=key, calendarId=cal["id"],
+                        startLocal="2026-12-21T" + start, endLocal="2026-12-21T" + end)
+
+        events = [block("a", CALENDAR, "09:00", "12:00"),
+                  block("b", HOME, "10:00", "11:00"), block("c", HOME, "10:00", "10:30"),
+                  block("d", extra, "10:30", "11:00"), block("e", HOME, "12:00", "13:00")]
+        self.receive("state", dict(calendars=[CALENDAR, HOME, extra], events=events))
+        self.receive("settings", dict(orderByCalendar=True, calendarOrder=[HOME["id"], extra["id"], CALENDAR["id"]]))
+
+        def left(key):
+            return self.el(f'#events [data-id="{key}"]').bounding_box()["x"]
+
+        self.assertLess(left("b"), left("c"))
+        self.assertEqual(left("c"), left("d"))
+        self.assertLess(left("d"), left("a"))
+        self.assertEqual(left("b"), left("e"))
+        self.assertGreater(self.el('#events [data-id="e"]').bounding_box()["width"],
+                           2 * self.el('#events [data-id="a"]').bounding_box()["width"])
+
+    def test_calendar_order_preserves_absent_sources_and_appends_new_calendars(self):
+        self.receive("settings", dict(orderByCalendar=True, hidden=[CALENDAR["id"]],
+                                      calendarOrder=[CALENDAR["id"], HOME["id"]]))
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=order]").click()
+        extra = dict(HOME, id="icloud:extra", name="Спорт")
+        self.receive("state", dict(calendars=[extra, CALENDAR], events=[]))
+        rows = self.el("#calendar-order li")
+        self.assertIn("скрыт", rows.first.inner_text())
+        rows.first.locator("[data-step='1']").click()
+        saved = self.sent("saveSettings")[-1]
+        self.assertEqual([extra["id"], HOME["id"], CALENDAR["id"]], saved["calendarOrder"])
+        self.assertEqual([CALENDAR["id"]], saved["hidden"])
+        self.receive("state", dict(calendars=[CALENDAR, HOME, extra], events=[]))
+        self.assertIn("Дом", rows.nth(1).inner_text())
+
+    def test_start_time_precedes_title_even_on_compact_overlaps(self):
+        short = dict(MEETING, id="b", calendarId=HOME["id"], subject="Звонок",
+                     startLocal="2026-12-21T10:20", endLocal="2026-12-21T10:35", recurring=True)
+        self.receive("state", dict(calendars=[CALENDAR, HOME], events=[MEETING, short]))
+        for mode in ["day", "monitor"]:
+            self.el(f"[data-view={mode}]").click()
+            boxes = self.el("#events .ev")
+            self.assertEqual(["10:00", "10:20"], boxes.locator(".ev-start").all_inner_texts())
+            self.assertEqual("до 11:00", boxes.first.locator(".ev-end").text_content())
+            self.assertNotIn("10:35", boxes.last.inner_text())
+            for box in boxes.all():
+                start = box.locator(".ev-start").bounding_box()
+                title = box.locator(".ev-title").bounding_box()
+                rect = box.bounding_box()
+                self.assertLessEqual(start["x"] + start["width"], title["x"])
+                self.assertGreaterEqual(start["y"], rect["y"] - 1)
+                self.assertLessEqual(start["y"] + start["height"], rect["y"] + rect["height"] + 1)
+        boxes.last.locator(".ev-start").click()
+        self.assertTrue(boxes.last.evaluate("e => e.classList.contains('selected')"))
+
+    def test_short_monitor_labels_leave_space_above_and_below(self):
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        self.receive("settings", dict(secondMonitor=True))
+        self.el("#day-next").click()
+        self.state(dict(MEETING, recurring=True, startLocal="2026-12-22T08:45", endLocal="2026-12-22T09:25"))
+        card = self.el("#events .ev")
+        box = card.bounding_box()
+        hour = self.el(".hour-row").first.bounding_box()["height"]
+        self.assertAlmostEqual(hour * 40 / 60, box["height"], delta=0.1)
+        for selector in [".ev-start", ".ev-title", ".ev-repeat svg"]:
+            label = card.locator(selector).bounding_box()
+            top = label["y"] - box["y"]
+            bottom = box["height"] - label["height"] - top
+            self.assertGreaterEqual(min(top, bottom), 3.9, selector)
+            self.assertAlmostEqual(top, bottom, delta=0.5)
+
+    def test_tomorrow_four_columns_give_titles_priority_then_restore_time(self):
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        self.receive("settings", dict(secondMonitor=True))
+        self.el("#day-next").click()
+
+        def meeting(key, subject, start, end):
+            return dict(MEETING, id=key, subject=subject, recurring=True,
+                        startLocal="2026-12-22T" + start, endLocal="2026-12-22T" + end)
+
+        long_title = "Обсуждение новых предложений " * 3
+        events = [meeting("a", "Статус большого проекта", "12:30", "13:30"),
+                  meeting("b", "О планах на следующий месяц", "12:30", "13:30"),
+                  meeting("c", "Обсуждение новой программы", "12:30", "13:15"),
+                  meeting("d", "План на следующую неделю", "12:30", "13:00"),
+                  meeting("e", long_title, "13:00", "13:30")]
+        self.state(*events)
+        # Переразметка по ResizeObserver следует за реальным кадром браузера,
+        # даже когда часы приложения в тесте остановлены.
+        crowded = self.el('#events [data-id="e"]')
+        start = crowded.locator(".ev-start")
+        expect(start).to_be_hidden()
+        for event in events[:4]:
+            card = self.el(f'#events [data-id="{event["id"]}"]')
+            self.assertAlmostEqual(230, card.bounding_box()["width"], delta=1)
+            self.assertEqual(event["subject"], card.locator(".ev-title").text_content())
+            self.assertTrue(card.evaluate("""el => {
+                const text = el.querySelector('.ev-content');
+                const title = el.querySelector('.ev-title');
+                return title.scrollWidth <= title.clientWidth + 1 &&
+                    text.scrollHeight <= text.clientHeight + 3 && text.scrollWidth <= text.clientWidth + 1 &&
+                    text.offsetTop >= 0 && text.offsetTop + text.offsetHeight <= el.clientHeight + 1;
+            }"""), event["subject"])
+        self.assertTrue(self.el('#events [data-id="a"] .ev-start').is_visible())
+        self.assertIn(long_title, crowded.get_attribute("title"))
+        self.assertIn("13:00 — 13:30", crowded.get_attribute("title"))
+
+        # После расширения тот же блок снова показывает время без нового снимка.
+        self.page.set_viewport_size(dict(width=4000, height=1253))
+        expect(start).to_be_visible()
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        expect(start).to_be_hidden()
+
+    def test_hour_lines_continue_behind_labels_after_zoom_and_view_change(self):
+        # Первая линия попадает на заголовок при всех трёх масштабах.
+        event = dict(MEETING, startLocal="2026-12-21T09:49", endLocal="2026-12-21T13:00")
+        self.state(event)
+
+        def visible_at(line, x, behind=None):
+            # Chromium учитывает и вырезы clip-path, и порядок слоёв под указателем.
+            return line.evaluate("""(line, [x, behind]) => {
+                line.style.pointerEvents = 'auto';
+                const y = line.getBoundingClientRect().y + 0.5;
+                const stack = document.elementsFromPoint(x, y);
+                line.style.removeProperty('pointer-events');
+                const label = behind ? stack.find(el => el.matches(behind)) : null;
+                return stack.includes(line) && (!behind || (label && stack.indexOf(label) < stack.indexOf(line)));
+            }""", [x, behind])
+
+        for mode, zoom in [(False, 1), (False, 1.37), (True, 1)]:
+            self.receive("settings", dict(zoom=zoom, secondMonitor=mode))
+            self.page.clock.run_for(100)
+            lines = self.el("#events .ev-hour")
+            self.assertEqual(3, lines.count())
+            for i, line in enumerate(lines.all()):
+                grid = self.el(".hour-line").nth(10 + i).bounding_box()
+                self.assertAlmostEqual(grid["y"], line.bounding_box()["y"], delta=0.5)
+                self.assertEqual("none", line.evaluate("e => getComputedStyle(e).pointerEvents"))
+                self.assertTrue(visible_at(line, grid["x"] + grid["width"] - 40))
+            title = self.el("#events .ev-title").bounding_box()
+            self.assertLessEqual(title["y"], lines.first.bounding_box()["y"])
+            self.assertLess(lines.first.bounding_box()["y"], title["y"] + title["height"])
+            start = self.el("#events .ev-start").bounding_box()
+            self.assertTrue(visible_at(lines.first, start["x"] + 5, ".ev-start"))
+            self.assertTrue(visible_at(lines.first, title["x"] + 5, ".ev-title"))
+            self.assertTrue(visible_at(lines.last, title["x"] + 5))
+            now = self.el("#events .ev-now")
+            if mode:
+                self.assertFalse(now.is_visible())
+                end = self.el("#events .ev-end").bounding_box()
+                self.assertLessEqual(end["y"], lines.nth(1).bounding_box()["y"])
+                self.assertLess(lines.nth(1).bounding_box()["y"], end["y"] + end["height"])
+                self.assertTrue(visible_at(lines.nth(1), start["x"] + 5))
+                self.assertTrue(visible_at(lines.nth(1), end["x"] + 5, ".ev-end"))
+            else:
+                self.assertAlmostEqual(self.el("#nowline").bounding_box()["y"], now.bounding_box()["y"], delta=0.5)
+                self.assertFalse(visible_at(now, title["x"] + 5))
+                self.assertTrue(visible_at(now, title["x"] + title["width"] + 20))
+
+    def test_drag_time_replaces_original_until_cancel(self):
+        self.state(dict(MEETING, canEdit=True))
+        block = self.el("#events .ev")
+        box = block.bounding_box()
+        x, y = box["x"] + 35, box["y"] + 10
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x, y + box["height"] / 2)
+        self.assertIn("10:30 — 11:30", block.inner_text())
+        self.assertNotIn("10:00", block.inner_text())
+        self.assertNotIn("до 11:00", block.inner_text())
+        self.page.keyboard.press("Escape")
+        self.page.mouse.up()
+        self.assertIn("10:00", block.inner_text())
+        self.assertIn("до 11:00", block.inner_text())
+        self.assertFalse(self.sent("updateEvent"))
+
+    def test_monitor_restores_day_preferences_and_keeps_month_visible(self):
+        prefs = dict(sidebarCollapsed=True, inspectorPinned=False, zoom=1.25)
+        self.receive("settings", prefs)
+        self.assertFalse(self.el("#monitor-strip").is_visible())
+        self.el("[data-view=monitor]").press("Enter")
+        saved = self.sent("saveSettings")[-1]
+        self.assertTrue(saved["secondMonitor"])
+        self.assertTrue(all(saved[k] == v for k, v in prefs.items()))
+        self.el("#toggle-sidebar").click()
+        self.assertTrue(self.el("#cal-groups").is_visible())
+        self.page.keyboard.press("Escape")
+        self.assertFalse(self.el("#cal-groups").is_visible())
+        self.el("#monitor-event").click()
+        self.assertIn("Совещание", self.el("#insp-body").inner_text())
+        for w, h in [(1430, 1253), (1100, 600)]:
+            self.page.set_viewport_size(dict(width=w, height=h))
+            self.page.clock.run_for(100)
+            month = self.el(".mini").bounding_box()
+            strip = self.el("#monitor-strip").bounding_box()
+            self.assertEqual(42, self.el("#mini-grid [data-date]:visible").count())
+            self.assertGreater(month["x"], w / 2)
+            self.assertAlmostEqual(month["y"] + month["height"], strip["y"], delta=1)
+            self.assertAlmostEqual(strip["y"] + strip["height"], h, delta=1)
+            self.assertEqual(w, strip["width"])
+            self.assertGreater(self.el("#panel-scroll").bounding_box()["height"], 60)
+        self.el("[data-plan=back]").click()
+        self.el("[data-view=day]").click()
+        self.assertFalse(self.sent("saveSettings")[-1]["secondMonitor"])
+        self.assertTrue(self.el(".window.collapsed.no-inspector .sidebar .mini").count())
+        self.assertAlmostEqual(64.75 * prefs["zoom"], self.page.evaluate("HOUR"))
+        self.page.reload()
+        self.receive("settings", saved)
+        self.state(MEETING)
+        self.assertTrue(self.el("#monitor-strip").is_visible())
+        self.assertTrue(self.el(".inspector .mini").is_visible())
+        self.assertFalse(self.sent("saveSettings"))
+
+    def test_monitor_live_clock_and_next_day(self):
+        self.el("[data-view=monitor]").click()
+        first = dict(MEETING, startLocal="2026-12-21T10:13", endLocal="2026-12-21T10:43")
+        second = dict(MEETING, id="b", subject="Завтрак", startLocal="2026-12-22T08:00", endLocal="2026-12-22T09:00")
+        self.state(second, first, dict(MEETING, id="c", allDay=True), dict(MEETING, id="d", response="declined"))
+        strip = self.el("#monitor-strip")
+        self.assertEqual("normal", strip.get_attribute("data-phase"))
+        self.assertIn("Через 11 мин", strip.inner_text())
+        self.assertIn("Завтрак", self.el(".monitor-agenda").inner_text())
+        self.page.clock.fast_forward(60_000)
+        self.assertEqual("soon", strip.get_attribute("data-phase"))
+        self.page.clock.fast_forward(10 * 60_000)
+        self.assertEqual("live", strip.get_attribute("data-phase"))
+        self.assertIn("Осталось 30 мин", strip.inner_text())
+        self.assertIn("до 10:43", strip.inner_text())
+        self.page.clock.fast_forward(30 * 60_000)
+        self.assertIn("Завтра, 22 декабря", strip.inner_text())
+        self.assertIn("Завтрак", strip.inner_text())
+        self.page.clock.fast_forward(14 * 3600_000)
+        self.assertIn("22 декабря", self.el("#day-title").inner_text())
+        self.assertIn("Через 7 ч 17 мин", strip.inner_text())
+        self.el("#toggle-sidebar").click()
+        self.el(".cal-row").click()
+        self.assertNotIn("Завтрак", strip.inner_text())
+        self.assertTrue(self.el("#monitor-event").is_disabled())
+        self.receive("syncStatus", dict(sources=[dict(group="iCloud")]))
+        self.assertIn("Нет полных данных", strip.inner_text())
+        self.assertNotIn("свободно", strip.inner_text())
+
+    def test_monitor_filter_only_changes_strip_and_survives_reload(self):
+        dinner = dict(MEETING, id="d", calendarId=HOME["id"], subject="Ужин",
+                      startLocal="2026-12-21T18:00", endLocal="2026-12-21T19:00")
+        snapshot = dict(calendars=[CALENDAR, HOME], events=[MEETING, dinner])
+        self.receive("state", snapshot)
+        self.el("[data-view=monitor]").click()
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=monitor]").press("Enter")
+        mode = self.el("#monitor-calendar-mode")
+        self.assertEqual("visible", mode.input_value())
+        mode.select_option("selected")
+        self.assertTrue(self.el("#monitor-event").is_disabled())
+        self.assertIn("Календари не выбраны", self.el("#monitor-title").inner_text())
+        self.el('#monitor-calendars input[value="icloud:home"]').press("Space")
+        self.assertEqual("Ужин", self.el("#monitor-title").inner_text())
+        self.assertEqual("Через 7 ч 58 мин", self.el("#monitor-countdown").inner_text())
+        self.assertEqual(["Совещание"], self.el(".monitor-agenda strong").all_inner_texts())
+        self.assertEqual(2, self.el("#events .ev").count())
+        saved = self.sent("saveSettings")[-1]
+        self.assertTrue(saved["filterMonitorCalendars"])
+        self.assertEqual([HOME["id"]], saved["monitorCalendarIds"])
+        self.assertEqual([], saved["hidden"])
+        self.assertFalse(self.sent("saveAccounts"))
+        self.el("#acc-cancel").click()
+        self.el("#monitor-event").click()
+        self.assertIn("Ужин", self.el("#insp-body").inner_text())
+        self.page.reload()
+        self.receive("settings", saved)
+        self.receive("state", snapshot)
+        self.assertEqual("Ужин", self.el("#monitor-title").inner_text())
+        self.el(".monitor-agenda button").click()
+        self.assertIn("Совещание", self.el("#insp-body").inner_text())
+        self.el("[data-plan=back]").click()
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=monitor]").click()
+        self.assertTrue(self.el('#monitor-calendars input[value="icloud:home"]').is_checked())
+        mode.select_option("visible")
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+        mode.select_option("selected")
+        self.assertEqual("Ужин", self.el("#monitor-title").inner_text())
+        self.el('#monitor-calendars input[value="exchange:test"]').check()
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+        self.assertEqual(["Ужин"], self.el(".monitor-agenda strong").all_inner_texts())
+
+    def test_monitor_filter_searches_beyond_agenda_and_respects_hidden(self):
+        other = dict(CALENDAR, id="icloud:other", group="iCloud", name="Другой")
+        early = [dict(MEETING, calendarId=other["id"], id=str(i), subject=f"Занятие {i}",
+                      startLocal=f"2026-12-21T{10+i}:00", endLocal=f"2026-12-21T{11+i}:00")
+                 for i in range(6)]
+        tomorrow = dict(MEETING, startLocal="2026-12-22T08:00", endLocal="2026-12-22T09:00")
+        self.receive("settings", dict(secondMonitor=True, filterMonitorCalendars=True,
+                                      monitorCalendarIds=[CALENDAR["id"]]))
+        self.receive("state", dict(calendars=[other], events=early))
+        self.assertTrue(self.el("#monitor-event").is_disabled())
+        self.assertEqual("В выбранных календарях нет встреч", self.el("#monitor-title").inner_text())
+        self.assertIn("Сегодня", self.el("#monitor-status").inner_text())
+        self.receive("state", dict(calendars=[other, CALENDAR], events=early, monitorEvents=early + [tomorrow]))
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+        self.assertIn("Завтра", self.el("#monitor-countdown").inner_text())
+        self.assertEqual([e["subject"] for e in early[:4]], self.el(".monitor-agenda strong").all_inner_texts())
+        self.el("#toggle-sidebar").click()
+        self.el('.cal-row[data-cal="exchange:test"]').click()
+        self.assertTrue(self.el("#monitor-event").is_disabled())
+        self.assertEqual([CALENDAR["id"]], self.sent("saveSettings")[-1]["monitorCalendarIds"])
+        self.el('.cal-row[data-cal="exchange:test"]').click()
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+
+    def test_monitor_date_navigation_does_not_move_clock(self):
+        self.receive("settings", dict(secondMonitor=True))
+        self.el("#mini-next").click()
+        self.assertIn("январь 2027", self.el("#mini-title").text_content())
+        self.el('#mini-grid [data-date="2027-01-10"]').click()
+        self.page.keyboard.press("ArrowDown")
+        self.assertEqual("2027-01-17", self.sent("selectDay")[-1]["date"])
+        self.receive("state", dict(events=[], monitorEvents=[MEETING], calendars=[CALENDAR], shownDate="2027-01-17"))
+        self.assertIn("17 января", self.el("#day-title").inner_text())
+        self.assertIn("Совещание", self.el("#monitor-strip").inner_text())
+        self.el("#monitor-event").click()
+        self.assertEqual("2026-12-21", self.sent("selectDay")[-1]["date"])
+        self.receive("state", dict(events=[MEETING], monitorEvents=[MEETING],
+                                   calendars=[CALENDAR], shownDate="2026-12-21"))
+        self.assertIn("Совещание", self.el("#insp-body").inner_text())
+        self.assertTrue(self.el("#monitor-clock").is_visible())
+        self.el("[data-view=year]").click()
+        self.assertFalse(self.el("#monitor-clock").is_visible())
+        self.el('#year-months [data-date="2026-12-21"]').first.click()
+        self.assertTrue(self.el("#monitor-clock").is_visible())
+        self.assertFalse(self.sent("saveSettings"))
+
+    def assert_monitor_hours(self, first, end):
+        viewport = self.el("#scroller").bounding_box()
+        row = self.el(".hour-row").nth(first).bounding_box()
+        self.assertAlmostEqual(viewport["y"] + 16, row["y"], delta=1)
+        self.assertAlmostEqual(viewport["height"] - 32, (end - first) * row["height"], delta=1)
+
+    def test_monitor_night_toggle_fits_tomorrow_and_keeps_boundary_titles(self):
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        self.receive("settings", dict(secondMonitor=True))
+        self.el("#day-next").click()
+        def event(key, start, end):
+            return dict(MEETING, id=key, startLocal="2026-12-22T" + start, endLocal="2026-12-22T" + end)
+        self.state(event("early", "05:00", "06:00"), event("edge", "06:15", "07:30"),
+                   event("day", "08:00", "08:40"), event("late", "22:00", "23:00"))
+        toggle = self.el("#monitor-night")
+        self.assertEqual("Скрыть ночь", toggle.inner_text())
+        self.assert_monitor_hours(0, 24)
+        block = self.el("#events [data-id=day]")
+        before = block.bounding_box()["height"]
+        toggle.press("Enter")
+        self.assert_monitor_hours(7, 22)
+        self.assertAlmostEqual(before * 1.6, block.bounding_box()["height"], delta=0.1)
+        self.assertEqual("Показать ночь · 3", toggle.inner_text())
+        self.assertFalse(self.el("#events [data-id=early]").is_visible())
+        self.assertFalse(self.el("#events [data-id=late]").is_visible())
+        edge = self.el("#events [data-id=edge]")
+        self.assertEqual("06:15", edge.locator("time").inner_text())
+        expect(edge.locator(".ev-title")).to_be_in_viewport(ratio=1)
+        toggle.click()
+        self.assert_monitor_hours(0, 24)
+        self.assertEqual(4, self.el("#events .ev:visible").count())
+        self.assertFalse(self.sent("saveSettings")[-1]["hideMonitorNight"])
+
+    def test_monitor_night_settings_survive_restart_without_changing_day(self):
+        self.receive("settings", dict(zoom=1.25))
+        self.assertFalse(self.el("#monitor-night").is_visible())
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=monitor]").click()
+        start, end = self.el("#monitor-day-start"), self.el("#monitor-day-end")
+        self.assertTrue(start.is_disabled() and end.is_disabled())
+        self.el("#monitor-hide-night").check()
+        start.select_option("8")
+        end.select_option("21")
+        self.assertTrue(start.locator("[value='21']").is_disabled())
+        self.assertTrue(end.locator("[value='8']").is_disabled())
+        self.el("#acc-cancel").click()
+        self.assertAlmostEqual(64.75 * 1.25, self.page.evaluate("HOUR"))
+        self.el("[data-view=monitor]").click()
+        saved = self.sent("saveSettings")[-1]
+        self.assertTrue(saved["hideMonitorNight"])
+        self.assertEqual((8, 21), (saved["monitorDayStart"], saved["monitorDayEnd"]))
+        self.page.reload()
+        self.receive("settings", saved)
+        self.state(MEETING)
+        self.el("#monitor-range").click()
+        self.assert_monitor_hours(8, 21)
+        self.el("#day-next").click()
+        self.page.set_viewport_size(dict(width=1100, height=600))
+        self.page.clock.run_for(120)
+        self.assert_monitor_hours(8, 21)
+        self.el("#monitor-night").click()
+        self.assert_monitor_hours(0, 24)
+        self.el("#monitor-night").click()
+        self.assert_monitor_hours(8, 21)
+        self.el("[data-view=day]").click()
+        self.assertAlmostEqual(64.75 * 1.25, self.page.evaluate("HOUR"))
+        self.assertFalse(self.sent("saveAccounts"))
+
+    def test_monitor_night_today_keeps_countdown_and_opens_late_event(self):
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        self.receive("settings", dict(secondMonitor=True, hideMonitorNight=True))
+        self.state(dict(MEETING, startLocal="2026-12-21T23:00", endLocal="2026-12-21T23:45"))
+        self.assert_monitor_hours(9, 22)
+        self.assertEqual("23:00", self.el("#monitor-time").inner_text())
+        self.assertFalse(self.el("#events .ev").is_visible())
+        self.el("#monitor-event").click()
+        self.page.clock.run_for(100)
+        expect(self.el("#events .ev.selected")).to_be_in_viewport()
+        self.assertIn("Совещание", self.el("#insp-body").inner_text())
+        self.el("#day-today").click()
+        self.assert_monitor_hours(9, 22)
+        self.page.clock.fast_forward(12 * 3600_000)
+        self.assert_monitor_hours(7, 22)
+        self.assertFalse(self.el("#monitor-range").is_visible())
+        self.el("#monitor-night").click()
+        self.assert_monitor_hours(0, 24)
+        self.el("#monitor-night").click()
+        self.page.clock.fast_forward(2 * 3600_000)
+        self.assertIn("22 декабря", self.el("#day-title").inner_text())
+        self.assert_monitor_hours(7, 22)
+
+    def test_monitor_night_drawing_uses_real_clock_time(self):
+        self.receive("settings", dict(secondMonitor=True, hideMonitorNight=True))
+        self.el("#day-next").click()
+        row = self.el(".hour-row").nth(9).bounding_box()
+        self.page.mouse.move(200, row["y"])
+        self.page.mouse.down()
+        self.page.mouse.move(200, row["y"] + row["height"] / 2)
+        self.page.mouse.up()
+        self.assertEqual("09:00", self.el("#new-start").input_value())
+        self.assertEqual("09:30", self.el("#new-end").input_value())
+        self.el("#new-cancel").click()
+        self.assertFalse(self.sent("createEvent"))
+
+    def test_monitor_full_day_and_time_search(self):
+        self.el("[data-view=monitor]").click()
+        self.assertGreater(self.page.evaluate("scroller.scrollTop"), 0)
+        self.el("#monitor-range").click()
+        self.assertEqual(0, self.page.evaluate("scroller.scrollTop"))
+        self.assertLessEqual(self.page.evaluate("scroller.scrollHeight - scroller.clientHeight"), 1)
+        self.state(dict(MEETING, subject="Изменение"))
+        self.assertEqual(0, self.page.evaluate("scroller.scrollTop"))
+        self.el("#monitor-range").click()
+        self.assertGreater(self.page.evaluate("scroller.scrollTop"), 0)
+        self.assertFalse(self.el(".plan-slot").count())
+        self.el("#monitor-find").click()
+        self.el(".plan-slot").first.click()
+        self.assertEqual("11:00", self.el("#new-start").input_value())
+        self.el("#new-cancel").click()
+        self.assertTrue(self.el("#monitor-strip").is_visible())
+        self.assertFalse(self.sent("createEvent") or self.sent("respond"))
+
+    def test_date_after_switch_and_midnight(self):
+        self.next_day()
+        self.next_day()
+        self.new_event()
+        self.page.evaluate("window.dispatchEvent(new Event('blur'))")
+        self.page.clock.fast_forward(120_100)
+        self.page.evaluate("window.dispatchEvent(new Event('focus'))")
+        self.assertIn("23 декабря", self.el("#day-title").inner_text())
+        self.page.clock.fast_forward(14 * 3600_000)
+        self.el("#new-subject").press("Enter")
+        event, = self.sent("createEvent")
+        for field in ["startLocal", "endLocal"]:
+            self.assertTrue(event[field].startswith("2026-12-23T"))
+
+    def test_single_submission_even_during_poll_and_manual_retry(self):
+        self.new_event()
+        field = self.el("#new-subject")
+        field.press("Enter")
+        field.press("Enter")
+        self.state(MEETING)
+        field.press("Enter")
+        field.press("Escape")
+        self.assertEqual(1, len(self.sent("createEvent")))
+        self.assertTrue(self.el("#new-save").is_disabled())
+        self.receive("createResult", dict(ok=False, message="Ошибка"))
+        self.assertEqual("Черновик", field.input_value())
+        self.el("#new-save").click()
+        self.receive("createResult", dict(ok=True))
+        self.assertEqual(2, len(self.sent("createEvent")))
+        self.assertFalse(self.el("#new-overlay").is_visible())
+
+    def test_cancel_with_enter_and_idle_return(self):
+        self.next_day()
+        self.new_event()
+        self.el("#new-cancel").press("Enter")
+        self.assertFalse(self.sent("createEvent"))
+        self.page.evaluate("window.dispatchEvent(new Event('blur'))")
+        self.page.clock.fast_forward(120_100)
+        self.assertIn("21 декабря", self.el("#day-title").inner_text())
+
+    def test_selection_refresh_hide_delete_and_navigation(self):
+        self.el("#events .ev").click()
+        self.state(dict(MEETING, joinUrl="https://example.com/new", endLocal="2026-12-21T11:30:00"))
+        self.assertIn("11:30", self.el("#events").inner_text())
+        self.assertIn("11:30", self.el("#insp-body").inner_text())
+        self.assertEqual("https://example.com/new", self.el("#insp-body a").get_attribute("href"))
+        self.el(".cal-row").click()
+        self.assertFalse(self.el("#insp-status").is_visible())
+        self.el(".cal-row").click()
+        self.el("#events .ev").click()
+        self.state()
+        self.assertFalse(self.el("#insp-body a").count())
+        self.state(MEETING)
+        self.el("#events .ev").click()
+        self.next_day()
+        self.assertFalse(self.el("#insp-status").is_visible())
+        self.assertFalse(self.el("#insp-body a").count())
+
+    def test_edit_survives_refresh(self):
+        own = dict(MEETING, canRespond=False, canEdit=True)
+        self.state(own)
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.el("#edit-subject").fill("Мой текст")
+        self.state(dict(own, subject="Обновление"))
+        self.assertEqual("Мой текст", self.el("#edit-subject").input_value())
+        self.el("#edit-cancel").click()
+        self.assertEqual("Обновление", self.el(".insp-title").inner_text())
+
+    def test_exchange_error_and_new_response(self):
+        self.el("#events .ev").click()
+        self.el("#my-status").click()
+        self.el("#status-menu [data-response=accepted]").click()
+        self.el("#notify-no").click()
+        self.assertFalse(self.sent("respond")[0]["notify"])
+        self.receive("respondFailed", dict(id="a", message="Exchange не подтвердил ответ"))
+        self.assertIn("не подтвердил", self.el("#toast").inner_text())
+        self.assertFalse(self.el("#my-status.status-sending").count())
+        self.assertIn("Нет ответа", self.el("#my-status").inner_text())
+        self.state(dict(MEETING, response="accepted"))
+        self.assertIn("Принято", self.el("#my-status").inner_text())
+
+    def test_midnight_and_exclusive_end(self):
+        night = dict(MEETING, startLocal="2026-12-21T23:00:00", endLocal="2026-12-22T01:00:00")
+        trip = dict(MEETING, id="b", subject="Отпуск", allDay=True, canRespond=False,
+                    startLocal="2026-12-20T00:00:00", endLocal="2026-12-23T00:00:00")
+        self.state(night, trip)
+        self.assertEqual("23:00", self.el("#events .ev-start").inner_text())
+        self.assertEqual("до 24:00", self.el("#events .ev-end").inner_text())
+        self.assertFalse(self.el(".allday-item .ev-start, .allday-item .ev-hour").count())
+        self.next_day()
+        self.assertEqual("00:00", self.el("#events .ev-start").inner_text())
+        self.assertEqual("до 01:00", self.el("#events .ev-end").inner_text())
+        self.assertFalse(self.el("#nowline").is_visible())
+        self.assertFalse(self.el("#events .ev-now").is_visible())
+        self.assertEqual("0px", self.el("#events .ev").evaluate("el => el.style.top"))
+        self.el(".allday-item").click()
+        self.assertIn("22 декабря", self.el("#insp-body").inner_text())
+        self.next_day()
+        self.assertFalse(self.el(".ev").count())
+        self.assertFalse(self.el(".insp-title").count())
+
+    def test_all_day_with_offset_and_new_link_only(self):
+        self.el("#events .ev").click(button="right")
+        self.state(dict(MEETING, joinUrl="https://example.com/replaced"))
+        self.assertFalse(self.el("#event-menu").is_visible())
+        self.assertEqual("https://example.com/replaced", self.el("#insp-body a").get_attribute("href"))
+        self.state(dict(MEETING, allDay=True, startLocal="2026-12-21T01:00:00", endLocal="2026-12-22T01:00:00"))
+        self.assertTrue(self.el(".allday-item").is_visible())
+        self.next_day()
+        self.assertFalse(self.el(".allday-item").count())
+
+    def test_next_meeting_countdown_join_and_local_reminder(self):
+        future = dict(MEETING, startLocal="2026-12-21T10:10:00")
+        self.state(future, dict(MEETING, id="declined", response="declined"),
+                   dict(MEETING, id="past", endLocal="2026-12-21T10:02:00"))
+        panel = self.el("#day-overview")
+        self.assertIn("Через 8 мин", panel.inner_text())
+        self.page.clock.fast_forward(60_000)
+        self.assertIn("Через 7 мин", panel.inner_text())
+        self.el(".plan-join").click()
+        self.assertEqual([MEETING["joinUrl"]], self.sent("openLink"))
+        remind = self.el("[data-plan=remind]")
+        remind.click()
+        self.assertTrue(remind.is_disabled())
+        self.assertEqual([dict(id="a", enabled=True)], self.sent("localReminder"))
+        self.receive("localReminderResult", dict(ok=True, enabled=True, id="a", atStart=True, localStarts=["a"]))
+        self.assertEqual("true", remind.get_attribute("aria-pressed"))
+        remind.click()
+        self.assertEqual(dict(id="a", enabled=False), self.sent("localReminder")[-1])
+        self.receive("localReminderResult", dict(ok=True, enabled=False, id="a", atStart=True, localStarts=[]))
+        self.assertEqual("false", remind.get_attribute("aria-pressed"))
+        self.state(dict(future, reminders=[0]))
+        self.assertTrue(remind.is_disabled())
+        self.page.clock.fast_forward(7 * 60_000)
+        self.assertIn("Идёт сейчас", panel.inner_text())
+        self.assertFalse(remind.count())
+        self.assertFalse(self.sent("setReminders") or self.sent("respond"))
+
+    def test_free_time_merges_overlaps_and_checks_hidden_calendars(self):
+        hidden = dict(CALENDAR, id="private", group="iCloud")
+        self.receive("settings", dict(hidden=["private"]))
+
+        def block(key, a, b, **kwargs):
+            return dict(MEETING, id=key, startLocal="2026-12-21T" + a, endLocal="2026-12-21T" + b, **kwargs)
+
+        items = [block("other", "11:00", "11:31", calendarId="private"),
+                 block("inner", "11:10", "11:30"), block("overlap", "11:30", "12:00"),
+                 block("lunch", "13:00", "13:30"), block("evening", "15:15", "17:30"),
+                 block("declined", "10:00", "18:00", response="declined"),
+                 block("free", "10:30", "14:00", busy=False)]
+        self.receive("state", dict(events=items, calendars=[CALENDAR, hidden]))
+        self.assertFalse(self.el("#events [data-id=other]").count())
+
+        def slots():
+            return self.el(".plan-slot").evaluate_all("list => list.map(x => x.dataset.min)")
+
+        self.assertEqual(["615", "720", "810"], slots())
+        self.el("[data-plan=length][data-min='60']").click()
+        self.assertEqual(["720", "810"], slots())
+        self.el("[data-plan=length][data-min='90']").click()
+        self.assertEqual(["810"], slots())
+        self.el("[data-plan=length][data-min='30']").click()
+        self.state(block("end", "10:00", "17:30"))
+        self.assertEqual(["1050"], slots())
+        self.next_day()
+        self.assertEqual(["600"], slots())
+        self.state(dict(MEETING, allDay=True, startLocal="2026-12-21T00:00", endLocal="2026-12-23T00:00"))
+        self.assertEqual([], slots())
+        self.assertIn("нет свободного окна", self.el("#free-time").inner_text())
+
+    def test_free_time_draft_rechecks_after_sync_before_save(self):
+        self.el("[data-plan=length][data-min='60']").click()
+        self.el(".plan-slot").first.click()
+        self.assertEqual("11:00", self.el("#new-start").input_value())
+        self.assertEqual("12:00", self.el("#new-end").input_value())
+        self.el("#new-subject").fill("Задача")
+        self.assertFalse(self.sent("createEvent"))
+        self.state(dict(MEETING, endLocal="2026-12-21T11:30:00"))
+        self.assertIn("занято", self.el("#slot-warning").inner_text())
+        self.el("#new-save").click()
+        self.assertFalse(self.sent("createEvent"))
+        self.el("#new-start").fill("11:30")
+        self.assertFalse(self.el("#slot-warning").is_visible())
+        self.el("#new-save").click()
+        created, = self.sent("createEvent")
+        self.assertTrue(created["startLocal"].startswith("2026-12-21T11:30"))
+
+    def test_missing_stale_or_partial_data_do_not_propose_free_time(self):
+        cloud = dict(group="iCloud")
+        self.receive("syncStatus", dict(sources=[cloud]))
+        self.assertFalse(self.el(".plan-slot").count())
+        self.assertIn("Нет полных данных", self.el("#free-time").inner_text())
+        self.el(".sync-label[data-source=iCloud]").click()
+        self.assertIn("Синхронизация", self.el("#panel-head").inner_text())
+        self.el("[data-plan=refresh]").click()
+        self.assertTrue(self.el("[data-plan=refresh]").is_disabled())
+        self.assertEqual(1, len(self.sent("refresh")))
+        self.receive("refreshDone", dict(ok=True))
+        cloud.update(lastSuccessUtc="2026-12-21T06:02:00Z")
+        self.receive("syncStatus", dict(sources=[cloud]))
+        self.el("[data-plan=back]").click()
+        self.assertTrue(self.el(".plan-slot").count())
+        self.page.clock.fast_forward(180_000)
+        self.assertFalse(self.el(".plan-slot").count())
+        self.assertIn("устареть", self.el("#free-time").inner_text())
+        cloud.update(authFailed=True)
+        self.receive("syncStatus", dict(sources=[cloud]))
+        self.assertFalse(self.el("[data-plan=refresh]").count())
+        self.receive("syncStatus", dict(sources=[]))
+        self.receive("state", dict(events=[], calendars=[CALENDAR], loadedFrom="2026-12-14T10:00",
+                                   loadedTo="2026-12-21T15:00"))
+        self.assertFalse(self.el(".plan-slot").count())
+
+    def test_inbox_opens_distant_hidden_meeting_and_keeps_explicit_confirmation(self):
+        invitation = dict(MEETING, id="far", subject="Обзор", startLocal="2027-01-20T12:00:00",
+                          endLocal="2027-01-20T13:00:00", conflicts=[dict(calendarId="private", subject="Личное")])
+        data = dict(inbox=[invitation], calendars=[dict(CALENDAR, pending=1)])
+        self.receive("settings", dict(inspectorPinned=False, hidden=["private", CALENDAR["id"]]))
+        self.receive("state", dict(data, events=[], shownDate="2026-12-21"))
+        self.assertEqual("1", self.el("#inbox-count").inner_text())
+        self.el("#open-inbox").click()
+        self.assertIn("скрытом календаре", self.el(".invitation").inner_text())
+        self.assertNotIn("Личное", self.el(".invitation").inner_text())
+        self.el(".invitation").click()
+        self.assertEqual("2027-01-20", self.sent("selectDay")[-1]["date"])
+        self.assertFalse(self.el(".insp-title").count())
+        self.receive("state", dict(data, events=[invitation], shownDate="2027-01-20"))
+        self.assertEqual("Обзор", self.el(".insp-title").inner_text())
+        self.assertTrue(self.el("#events .selected").count())
+        self.assertFalse(self.sent("respond") or self.sent("saveSettings"))
+        self.el("#my-status").click()
+        self.el("#status-menu [data-response=accepted]").click()
+        self.assertFalse(self.sent("respond"))
+        self.el("#notify-no").click()
+        self.assertFalse(self.sent("respond")[0]["notify"])
+        self.el("[data-plan=inbox]").click()
+        self.assertFalse(self.el("#events .ev").count())
+        self.receive("state", dict(inbox=[], calendars=[CALENDAR], events=[], shownDate="2027-01-20"))
+        self.assertIn("Нет приглашений", self.el("#day-overview").inner_text())
+        self.assertEqual("", self.el("#inbox-count").text_content())
+
+    def test_open_notification_preserves_draft_then_selects_meeting(self):
+        self.new_event()
+        self.receive("focusEvent", MEETING)
+        self.assertEqual("Черновик", self.el("#new-subject").input_value())
+        self.el("#new-cancel").click()
+        self.receive("focusEvent", MEETING)
+        self.assertEqual("Совещание", self.el(".insp-title").inner_text())
+        self.assertFalse(self.sent("createEvent") or self.sent("respond"))
+
+    def test_notification_preview_and_saved_settings_without_account_changes(self):
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=notifications]").click()
+        self.assertEqual("wincal", self.el("#notification-mode").input_value())
+        self.assertEqual("bottom-left", self.el("#notification-corner").input_value())
+        self.assertEqual("active", self.el("#notification-monitor").input_value())
+        self.assertEqual("30", self.el("#notification-seconds").input_value())
+        self.el("#notification-corner").select_option("top-left")
+        self.el("#notification-monitor").select_option("pointer")
+        self.el("#notification-seconds").select_option("0")
+        self.el("#notification-sound").uncheck()
+        options = self.sent("saveSettings")[-1]
+        self.assertEqual("top-left", options["notificationCorner"])
+        self.assertEqual("pointer", options["notificationMonitor"])
+        self.assertEqual(0, options["notificationSeconds"])
+        self.assertFalse(options["notificationSound"])
+        self.el("#notification-preview").click()
+        self.assertEqual([None], self.sent("previewNotification"))
+        self.assertFalse(self.sent("saveAccounts") or self.sent("createEvent") or self.sent("localReminder"))
+        self.el("#notification-mode").select_option("windows")
+        self.assertFalse(self.el("#notification-preview").is_visible())
+        self.assertEqual("windows", self.sent("saveSettings")[-1]["notificationMode"])
+        self.el("#acc-cancel").click()
+        self.receive("settings", options)
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=notifications]").click()
+        self.assertTrue(self.el("#notification-preview").is_visible())
+        self.assertEqual("top-left", self.el("#notification-corner").input_value())
+        self.assertFalse(self.el("#notification-sound").is_checked())
+
+    def test_sync_first_failure_delay_recovery_and_auth(self):
+        exchange = dict(group="Exchange", lastSuccessUtc="2026-12-21T06:02:00Z")
+        apple = dict(group="iCloud")
+        cloud = self.el('[data-source="iCloud"]')
+        work = self.el('[data-source="Exchange"]')
+        self.receive("syncStatus", dict(sources=[exchange, apple]))
+        self.assertEqual("Загрузка…", cloud.inner_text())
+        apple.update(failed=True)
+        self.receive("syncStatus", dict(sources=[exchange, apple]))
+        self.assertEqual("Нет данных", cloud.inner_text())
+        apple.update(lastSuccessUtc="2026-12-21T06:00:00Z")
+        self.receive("syncStatus", dict(sources=[exchange, apple]))
+        self.assertEqual("10:00", cloud.inner_text())
+        self.page.clock.fast_forward(60_000)
+        self.assertEqual("Задержка 3 мин", cloud.inner_text())
+        self.assertEqual("10:02", work.inner_text())
+        self.assertTrue(self.el("#toggle-sidebar.sync-warning").count())
+        apple.update(lastSuccessUtc="2026-12-21T06:03:00Z", failed=False)
+        self.receive("syncStatus", dict(sources=[exchange, apple]))
+        self.assertFalse(self.el("#toggle-sidebar.sync-warning").count())
+        self.assertEqual("10:03", cloud.inner_text())
+        exchange.update(failed=True, authFailed=True)
+        self.receive("syncStatus", dict(sources=[exchange, apple]))
+        self.assertEqual("Ошибка входа", work.inner_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

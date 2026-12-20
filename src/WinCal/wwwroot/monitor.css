@@ -1,0 +1,150 @@
+/* Вкладка «Второй монитор». Сетка, редактор и мини-календарь общие с днём. */
+body:not(.monitor-view) .monitor-only,
+.monitor-view #toggle-inspector,
+.monitor-view .zoom,
+.monitor-view .panel-head[hidden],
+.monitor-view #monitor-range[hidden] { display: none; }
+
+.monitor-view .window {
+  --gutter-w: 86px;
+  --inspector-w: clamp(340px, 28vw, 430px);
+  grid-template-rows: 52px minmax(0, 1fr) clamp(108px, 13vh, 176px);
+  font-variant-numeric: tabular-nums;
+}
+.monitor-view .toolbar { background: var(--panel); border-bottom: 1px solid var(--panel-line); }
+.monitor-view .toolbar-right { align-self: center; }
+.monitor-view #toggle-sidebar, #monitor-find {
+  width: auto; height: 32px; align-items: center; gap: 7px; padding: 0 9px;
+  color: var(--text); font: inherit; font-weight: 500; border: none; border-radius: 8px;
+}
+.monitor-view #toggle-sidebar, .monitor-view #monitor-find { display: flex; }
+#monitor-find { background: none; }
+.monitor-view #toggle-sidebar:hover, #monitor-find:enabled:hover, #monitor-find[aria-pressed=true] {
+  background: var(--hover); color: var(--action);
+}
+#monitor-find:disabled { color: var(--text-2); }
+.monitor-view .sidebar { display: none; }
+.monitor-view .window.show-calendars .sidebar {
+  display: flex; position: absolute; inset: 46px auto auto 12px;
+  width: 300px; max-height: calc(100% - 60px); padding: 8px 0 12px;
+  border: 1px solid var(--panel-line); border-radius: 12px; z-index: 35;
+  box-shadow: 0 6px 28px #0002;
+}
+.monitor-view .cal-row { height: 34px; font-size: 15px; }
+
+/* Над полосой остаётся целый месяц, даже при открытой форме события. */
+.monitor-view .mini {
+  --cell: clamp(24px, min(3.1vw, 4vh), 45px);
+  border-top: 1px solid var(--panel-line); padding: 12px 20px 19px; flex: none;
+}
+.monitor-view .mini-head { font-size: clamp(17px, 1.55vw, 23px); margin-bottom: 12px; }
+.monitor-view .mini-head b { font-weight: 600; }
+.monitor-agenda { padding: 20px 5px 0; }
+.monitor-agenda h2 { color: var(--subtle); font-size: 17px; font-weight: 550; padding: 0 8px 5px; }
+.monitor-agenda button {
+  color: var(--text); background: none; font: inherit; border: none; border-radius: 9px;
+  display: grid; gap: 5px; width: 100%; padding: 14px 8px; text-align: left;
+}
+.monitor-agenda button:hover { background: var(--hover); }
+.monitor-agenda span { font-size: 15px; color: var(--subtle); }
+.monitor-agenda strong {
+  font-size: clamp(16px, 1.4vw, 21px); font-weight: 550; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.monitor-view .mini-head b::first-letter { text-transform: uppercase; }
+.monitor-view .mini-nav { width: 34px; height: 32px; line-height: 1; font-size: 24px; }
+.monitor-view .mini-grid { font-size: clamp(15px, 1.35vw, 21px); row-gap: 3px; }
+.monitor-view .mini-grid .wd { color: var(--subtle); font-size: .84em; }
+.monitor-view .mini-grid button {
+  display: grid; place-items: center; width: var(--cell); height: var(--cell);
+  justify-self: center; border-radius: 50%;
+}
+.monitor-view .mini-grid .out:not(.today):not(.picked) { color: var(--text-2); }
+.monitor-view .mini-grid .today { background: #d93837; color: white; font-weight: 600; }
+.monitor-view .mini-grid .picked { background: var(--primary-bg); color: white; }
+@media (max-height: 860px) {
+  .monitor-agenda { padding-top: 10px; }
+  .monitor-agenda h2 { font-size: 14px; }
+  .monitor-agenda button { padding-block: 6px; gap: 2px; }
+  .monitor-agenda span { font-size: 13px; }
+  .monitor-view .mini { --cell: 24px; padding-block: 5px 9px; }
+  .monitor-view .mini-head { font-size: 16px; margin-bottom: 3px; }
+  .monitor-view .mini-head .mini-nav { height: 24px; font-size: 18px; }
+  .monitor-view .mini-grid { font-size: 14px; row-gap: 0; }
+}
+
+.monitor-view .day-head { padding: 16px 21px; }
+.monitor-view .insp-nav { align-items: center; }
+.monitor-view .insp-nav button { min-height: 32px; min-width: 32px; font-size: 15px; }
+.monitor-view .insp-nav .circ { font-size: 21px; }
+.monitor-view #monitor-night { display: flex; align-items: center; gap: 6px; }
+.monitor-view #monitor-night, #monitor-range { white-space: nowrap; }
+.monitor-view .insp-nav #monitor-night.active { color: var(--action); background: color-mix(in srgb, var(--action) 11%, transparent); }
+.monitor-view #day-prev { margin-left: 12px; }
+@media (min-width: 1211px) and (max-width: 1280px) {
+  .monitor-view .day-title { font-size: 30px; }
+}
+#monitor-hours { margin: 10px 0 14px; border-bottom: 1px solid var(--panel-line); padding-bottom: 14px; }
+#monitor-hours label { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); margin: 0; }
+#monitor-hide-night { width: 15px; height: 15px; accent-color: var(--primary-bg); }
+.monitor-interval { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
+.monitor-interval select { width: 92px; }
+.monitor-interval select:disabled { color: var(--text-2); }
+#monitor-calendars { max-height: clamp(100px, 100vh - 406px, 288px); }
+.monitor-view .grid-scroll { padding-block: 16px; }
+.monitor-view .hour-label {
+  color: var(--subtle); font-size: clamp(13px, 1.25vw, 19px);
+  line-height: 1; transform: translateY(-.5em); padding-right: 12px;
+}
+.monitor-view .hour-label:is(.near-now, .alternate) { visibility: hidden; }
+/* При ручной прокрутке снова доступны все сутки. До неё убираем из полей
+   сетки обрывки ночных встреч и оставляем подпись у переходящих через границу. */
+.monitor-view .daytime .outside-hours:not(.dragging, .moving) { visibility: hidden; }
+.monitor-view .daytime .crosses-hours { overflow: clip; }
+.monitor-view .daytime .crosses-hours .ev-content { position: sticky; inset-block: 4px; }
+.monitor-view .daytime .crosses-hours .ev-sub { display: none; }
+.monitor-view .nowline { z-index: 0; border-width: 2px; }
+.monitor-view .nowline b { font-size: 17px; padding: 5px 7px; background: #d93837; }
+.monitor-view .ev-now { display: none; }
+.monitor-view .ev { font-size: clamp(17px, 1.45vw, 23px); padding-inline: 14px 24px; }
+.monitor-view .ev-title { font-weight: 600; overflow-wrap: anywhere; }
+.monitor-view .ev:not(.short):not(.allday-item) { padding-top: 7px; }
+.monitor-view .ev-sub { font-size: .79em; }
+.monitor-view .ev-sub svg { width: 14px; height: 14px; }
+.monitor-view .ev.compact { font-size: 13px; }
+.monitor-view .dense .ev.compact { font-size: 11px; }
+@media (max-height: 860px) {
+  .monitor-view .day-head { padding-block: 5px; }
+  .monitor-view .hour-label { font-size: 13px; }
+}
+
+/* Главный ориентир расположен у стыка экранов. Время справа не сокращаем. */
+.monitor-view #monitor-strip {
+  --accent: #58458d;
+  --surface: #f5f4fb;
+  grid-column: 1 / -1; grid-row: 3; min-width: 0;
+  display: flex; align-items: center; justify-content: space-between; gap: 32px;
+  background: var(--surface); border-top: 1px solid var(--panel-line);
+  padding: 0 clamp(24px, 2.4vw, 42px);
+}
+.monitor-view.dark #monitor-strip { --surface: #292733; --accent: #cdbfff; }
+.monitor-view #monitor-strip[data-phase=soon] { --surface: var(--notice-bg); --accent: var(--notice-fg); }
+.monitor-view #monitor-strip[data-phase=live] { --surface: #e6f4ec; --accent: #196442; }
+.monitor-view.dark #monitor-strip[data-phase=live] { --surface: #20382f; --accent: #a1e7c1; }
+.monitor-current { flex: none; max-width: 34%; }
+#monitor-clock { font-size: clamp(42px, min(5vw, 6vh), 78px); letter-spacing: -.04em; line-height: 1.12; }
+#monitor-status { font-size: clamp(16px, 1.5vw, 24px); color: var(--subtle); margin-top: 4px; }
+#monitor-status.warning { color: var(--notice-fg); font-size: 16px; font-weight: 500; }
+#monitor-event {
+  color: inherit; font: inherit; text-align: right; background: none; border: none;
+  border-radius: 6px; min-width: 0; padding: 6px 0;
+}
+#monitor-event:enabled:hover #monitor-title { text-decoration: underline; text-underline-offset: .1em; text-decoration-thickness: 1px; }
+#monitor-countdown { color: var(--accent); font-size: clamp(22px, min(2.4vw, 3vh), 38px); font-weight: 550; }
+.monitor-line {
+  display: flex; align-items: baseline; justify-content: flex-end; gap: 24px; margin-top: 4px;
+  font-size: clamp(30px, min(3.45vw, 4vh), 56px); font-weight: 650; letter-spacing: -.025em;
+}
+#monitor-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#monitor-time { flex: none; color: var(--accent); font-weight: 500; }
+#monitor-time:empty { display: none; }

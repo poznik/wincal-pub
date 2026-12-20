@@ -1,0 +1,46 @@
+# Локальные настройки и данные календарей
+.env
+.env.*
+!.env.example
+*.local.json
+credentials.dat
+settings.json
+local-reminders.json
+notified.json
+secrets/
+data/
+*.ics
+*.ics.zip
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.pem
+*.pfx
+*.key
+
+# Среда разработки и результаты сборки
+bin/
+obj/
+artifacts/
+publish/
+TestResults/
+*.user
+*.suo
+.vs/
+.idea/
+.vscode/
+__pycache__/
+.venv/
+Thumbs.db
+.DS_Store
+.claude/
+.codex/
+CLAUDE.md
+AGENTS.md
+
+# Локальные материалы интерфейса
+refer/
+prototype/
+screenshots/
+assets/fonts/SF*
