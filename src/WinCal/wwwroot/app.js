@@ -13,7 +13,7 @@ let events = [];
 let syncSources = [];
 let settings = {
   zoom: 1, inspectorPinned: true, sidebarCollapsed: false, secondMonitor: false, hidden: [], minimizeTo: 'tray',
-  hideMonitorNight: false, monitorDayStart: 7, monitorDayEnd: 22,
+  hideMonitorNight: false, expandMonitorHours: false, monitorDayStart: 7, monitorDayEnd: 22,
   orderByCalendar: false, calendarOrder: [],
   filterMonitorCalendars: false, monitorCalendarIds: [],
 };
@@ -183,8 +183,8 @@ function applySettings(s) {
     settings.monitorDayStart = 7;
     settings.monitorDayEnd = 22;
   }
-  setView(settings.secondMonitor ? 'monitor' : 'day');
   if (visibilityChanged) { renderCalendars(); renderEvents(); }
+  setView(settings.secondMonitor ? 'monitor' : 'day');
 }
 
 /**
@@ -259,6 +259,11 @@ const cube = color => `<span class="cube" style="background:${esc(color)}"></spa
 // У отсутствующих источников остаются свои места. Новые календари идут в конец.
 function calendarOrderIds() {
   return [...new Set([...settings.calendarOrder, ...calendars.map(c => c.id)])];
+}
+
+function calendarRank(order) {
+  const ranks = new Map(order.map((id, i) => [id, i]));
+  return e => ranks.get(e.calendarId) ?? ranks.size;
 }
 
 function calendarLabel(cal) {
@@ -620,13 +625,19 @@ function eventHours(e) {
 // Проверяем реальный текст: две встречи одной ширины могут требовать
 // разной раскладки. Читаем размеры всей группы перед каждой сменой стиля.
 function fitEventTitles(cards) {
-  for (const card of cards) card.classList.remove('fit-title', 'title-only');
+  for (const card of cards) card.classList.remove('fit-title', 'title-only', 'hide-details');
   const tight = [];
+  const clippedDetails = [];
   for (const card of cards) {
     const title = card.querySelector('.ev-title');
     const height = card.clientHeight;
-    if (!height || (title.scrollWidth <= title.clientWidth &&
-        title.offsetTop + title.offsetHeight <= height + 1)) continue;
+    if (!height) continue;
+    if (title.scrollWidth <= title.clientWidth && title.offsetTop + title.offsetHeight <= height + 1) {
+      const detail = card.querySelector('.ev-sub');
+      if (monitor.active && detail && detail.offsetTop + detail.offsetHeight > height + 1)
+        clippedDetails.push(card);
+      continue;
+    }
     // Оставляем по 2 пикселя с краёв. При высоте от 28 пикселей сохраняем
     // две строки, а в самых низких карточках бережём размер шрифта.
     const available = Math.max(11, height - 4);
@@ -636,6 +647,7 @@ function fitEventTitles(cards) {
     const step = Math.min(rowLimit, Math.round(size * 1.08));
     tight.push({ card, size, step, rows: Math.floor(available / step) });
   }
+  for (const card of clippedDetails) card.classList.add('hide-details');
   for (const { card, size, step, rows } of tight) {
     card.style.setProperty('--title-size', size + 'px');
     card.style.setProperty('--title-step', step + 'px');
@@ -674,6 +686,7 @@ function renderEvents() {
   const visible = visibleEvents();
   reconcileSelection(visible);
   const segments = layout(timedSegments(visible));
+  monitor.setDayEvents(segments);
   eventSizes.disconnect();
   layer.innerHTML = '';
 
@@ -732,6 +745,21 @@ function renderAllDay(list) {
   $('allday').classList.toggle('empty', list.length === 0);
 }
 
+// Сетка и нижняя панель одинаково группируют встречи по времени начала.
+// Продлеваем группу при каждом пересечении. Касание границ её не продлевает.
+function* overlapGroups(sorted) {
+  let group = [], end = null;
+  for (const e of sorted) {
+    if (end && e.start >= end) {
+      yield group;
+      group = [];
+    }
+    if (!group.length || e.end > end) end = e.end;
+    group.push(e);
+  }
+  if (group.length) yield group;
+}
+
 /**
  * Раскладка пересечений: события делят ширину на колонки.
  *
@@ -742,13 +770,9 @@ function renderAllDay(list) {
 function layout(list) {
   const sorted = [...list].sort((a, b) => a.start - b.start || b.end - a.end);
   const order = settings.orderByCalendar ? calendarOrderIds() : [];
-  const ranks = new Map(order.map((id, i) => [id, i]));
-  const rank = e => ranks.get(e.calendarId) ?? ranks.size;
+  const rank = calendarRank(order);
 
-  let cluster = [];        // события текущей группы пересечений
-  let clusterEnd = null;   // самое позднее окончание в группе
-
-  const closeCluster = () => {
+  for (const cluster of overlapGroups(sorted)) {
     // Границы группы определяет время. Внутри неё сначала раскладываем
     // календари по приоритету, сохраняя порядок по времени в каждом из них.
     if (order.length) cluster.sort((a, b) => rank(a) - rank(b));
@@ -774,26 +798,15 @@ function layout(list) {
       width = Math.max(width, col + 1);
     }
     for (const e of cluster) e._cols = width;
-    cluster = [];
-    clusterEnd = null;
-  };
-
-  for (const e of sorted) {
-    // Событие не задевает группу — значит группа кончилась
-    if (clusterEnd !== null && e.start >= clusterEnd) closeCluster();
-
-    cluster.push(e);
-    if (clusterEnd === null || e.end > clusterEnd) clusterEnd = e.end;
   }
-  closeCluster();
 
   return sorted;
 }
 
 function positionEvents(segments = layout(timedSegments(visibleEvents()))) {
-  const daytime = monitor.active && settings.hideMonitorNight;
+  const daytime = monitor.active && !settings.expandMonitorHours;
   const from = daytime ? monitor.firstHour() * 60 : 0;
-  const to = daytime ? settings.monitorDayEnd * 60 : 1440;
+  const to = daytime ? monitor.endHour() * 60 : 1440;
   // Раскладку пересчитываем здесь, а не только при перерисовке: объекты
   // событий пересоздаются на каждом обновлении данных, и без этого блок мог
   // остаться во всю ширину, спрятав под собой соседний.
@@ -1453,7 +1466,7 @@ let plannedScroll = null;
 let idleTimer = null;
 
 function scrollTo(px) {
-  grid.classList.toggle('daytime', monitor.active && settings.hideMonitorNight && autoCenter);
+  grid.classList.toggle('daytime', monitor.active && !settings.expandMonitorHours && autoCenter);
   scroller.scrollTop = clamp(px, 0, scroller.scrollHeight - scroller.clientHeight);
   // Событие scroll может прийти и после следующего кадра, особенно при
   // изменении масштаба. Учитываем округление позиции самим браузером.
@@ -1484,12 +1497,15 @@ function relayout(anchor = null) {
 function drawNow() {
   const now = new Date();
   const first = monitor.active ? monitor.firstHour() : 0;
+  const end = monitor.active ? monitor.endHour(now) : 24;
   const dense = grid.classList.contains('dense');
   const showNow = monitor.active && isToday() && (!autoCenter || monitor.withinDay(now));
   nowline.classList.toggle('outside-hours', monitor.active && !monitor.withinDay(now));
   grid.style.setProperty('--now-y', y(minutesOf(now)) + 'px');
   nowline.querySelector('b').textContent = hhmm(now);
   grid.querySelectorAll('.hour-label').forEach((label, hour) => {
+    // В нижнее поле может попасть часть подписи следующего часа.
+    label.parentElement.classList.toggle('outside-hours', hour > end);
     label.classList.toggle('alternate', dense && (hour - first) % 2 !== 0);
     label.classList.toggle('near-now', showNow && Math.abs(y(hour * 60 - minutesOf(now))) < 24);
   });
@@ -2026,7 +2042,10 @@ addEventListener('mouseup', () => {
 function cancelMove() {
   if (!moveDrag) return;
   moveDrag = null;
-  positionEvents();
+  // Во время перетаскивания масштаб заморожен. К ответу сервера уже
+  // могло измениться время последней встречи.
+  if (monitor.active) relayout();
+  else positionEvents();
 }
 
 /** Ответ приложения на перенос мышью. К этому моменту календарь уже перечитан. */
@@ -2303,7 +2322,7 @@ function showCalendarOrder() {
   $('calendar-order-note').textContent = !settings.orderByCalendar
     ? 'Слева будет встреча, которая началась раньше.'
     : !calendars.length ? 'Пока нет загруженных календарей.'
-    : 'Чем выше календарь в списке, тем левее его встречи в сетке дня и в режиме «Второй монитор».';
+    : 'Чем выше календарь, тем левее его встречи в сетке. Внизу второго монитора встреча из первого календаря в группе показана крупнее.';
   list.hidden = !settings.orderByCalendar || !calendars.length;
   if (list.hidden) return;
 
@@ -2347,6 +2366,7 @@ $('calendar-order').addEventListener('click', ({ target }) => {
   showCalendarOrder();
   saveSettings();
   positionEvents();
+  if (monitor.active) planner.render();
 });
 
 function showMonitorSettings() {

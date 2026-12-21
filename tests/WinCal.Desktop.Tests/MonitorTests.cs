@@ -27,15 +27,18 @@ public class MonitorTests
     {
         var old = JsonSerializer.Deserialize<UiSettings>("""{"secondMonitor":true}""", Bridge.Json)!;
         Assert.False(old.HideMonitorNight);
+        Assert.False(old.ExpandMonitorHours);
         Assert.Equal(7, old.MonitorDayStart);
         Assert.Equal(22, old.MonitorDayEnd);
 
         var saved = old with { HideMonitorNight = true, MonitorDayStart = 6, MonitorDayEnd = 23 };
         foreach (var hide in new[] { true, false })
+        foreach (var expand in new[] { true, false })
         {
-            var json = JsonSerializer.Serialize(saved with { HideMonitorNight = hide }, Bridge.Json);
+            var json = JsonSerializer.Serialize(saved with { HideMonitorNight = hide, ExpandMonitorHours = expand }, Bridge.Json);
             var actual = JsonSerializer.Deserialize<UiSettings>(json, Bridge.Json)!;
             Assert.Equal(hide, actual.HideMonitorNight);
+            Assert.Equal(expand, actual.ExpandMonitorHours);
             Assert.Equal(6, actual.MonitorDayStart);
             Assert.Equal(23, actual.MonitorDayEnd);
         }

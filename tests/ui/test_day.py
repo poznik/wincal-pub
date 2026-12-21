@@ -160,7 +160,8 @@ class DayTests(unittest.TestCase):
 
     def test_short_monitor_labels_leave_space_above_and_below(self):
         self.page.set_viewport_size(dict(width=1430, height=1253))
-        self.receive("settings", dict(secondMonitor=True))
+        # При подгонке под единственную встречу карточка уже не короткая.
+        self.receive("settings", dict(secondMonitor=True, expandMonitorHours=True))
         self.el("#day-next").click()
         self.state(dict(MEETING, recurring=True, startLocal="2026-12-22T08:45", endLocal="2026-12-22T09:25"))
         card = self.el("#events .ev")
@@ -233,7 +234,8 @@ class DayTests(unittest.TestCase):
             }""", [x, behind])
 
         for mode, zoom in [(False, 1), (False, 1.37), (True, 1)]:
-            self.receive("settings", dict(zoom=zoom, secondMonitor=mode))
+            # Для проверки пересечения с подписью нужен известный масштаб.
+            self.receive("settings", dict(zoom=zoom, secondMonitor=mode, expandMonitorHours=True))
             self.page.clock.run_for(100)
             lines = self.el("#events .ev-hour")
             self.assertEqual(3, lines.count())
@@ -316,6 +318,21 @@ class DayTests(unittest.TestCase):
         self.assertTrue(self.el(".inspector .mini").is_visible())
         self.assertFalse(self.sent("saveSettings"))
 
+    def test_monitor_gradient_follows_theme_and_phase(self):
+        self.el("[data-view=monitor]").click()
+        strip = self.el("#monitor-strip")
+        for dark in (False, True):
+            self.receive("theme", dict(dark=dark))
+            gradients = set()
+            for start in ("10:30", "10:10", "10:00"):
+                self.state(dict(MEETING, startLocal="2026-12-21T" + start))
+                gradient = strip.evaluate("el => getComputedStyle(el).backgroundImage")
+                self.assertTrue(gradient.startswith("linear-gradient("), gradient)
+                self.assertIn("rgb(32, 49, 71)" if dark else "rgb(225, 238, 255)", gradient)
+                gradients.add(gradient)
+            self.assertEqual(3, len(gradients))
+            self.assertIn("rgb(33, 79, 67)" if dark else "rgb(199, 239, 223)", gradient)
+
     def test_monitor_live_clock_and_next_day(self):
         self.el("[data-view=monitor]").click()
         first = dict(MEETING, startLocal="2026-12-21T10:13", endLocal="2026-12-21T10:43")
@@ -344,6 +361,99 @@ class DayTests(unittest.TestCase):
         self.receive("syncStatus", dict(sources=[dict(group="iCloud")]))
         self.assertIn("Нет полных данных", strip.inner_text())
         self.assertNotIn("свободно", strip.inner_text())
+
+    def test_monitor_overlap_priority_and_individual_actions(self):
+        early = dict(MEETING, id="b", calendarId=HOME["id"], subject="Завтрак",
+                     startLocal="2026-12-21T10:10", endLocal="2026-12-21T10:40")
+        main = dict(MEETING, startLocal="2026-12-21T10:30", canEdit=True, canRespond=False)
+        later = dict(main, id="c", subject="Разбор", startLocal="2026-12-21T10:45")
+        separate = dict(main, id="d", subject="Обед", startLocal="2026-12-21T11:00",
+                        endLocal="2026-12-21T12:00")
+        self.receive("state", dict(calendars=[HOME, CALENDAR], events=[later, separate, early, main]))
+        self.receive("settings", dict(secondMonitor=True, calendarOrder=[CALENDAR["id"], HOME["id"]]))
+        self.assertEqual("Совещание", self.el("#monitor-title").inner_text())
+        self.assertEqual("Через 28 мин", self.el("#monitor-countdown").inner_text())
+        self.assertEqual("10:30", self.el("#monitor-time").inner_text())
+        others = self.el("#monitor-others button")
+        self.assertEqual(["Разбор", "Завтрак"], others.locator("span").all_inner_texts())
+        self.assertEqual(["10:45", "10:10"], others.locator("time").all_inner_texts())
+        self.assertEqual(["Обед"], self.el(".monitor-agenda strong").all_inner_texts())
+        others.last.focus()
+        self.page.clock.fast_forward(60_000)
+        self.assertTrue(self.el("#monitor-others button:focus").count())
+        self.page.keyboard.press("Enter")
+        self.assertIn("Завтрак", self.el("#insp-body").inner_text())
+        self.el("#monitor-event").click()
+        self.assertIn("Совещание", self.el("#insp-body").inner_text())
+        self.el("#edit-open").click()
+        self.assertTrue(self.el("#monitor-event").is_disabled())
+        self.assertTrue(others.last.is_disabled())
+        self.el("#edit-cancel").click()
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=order]").click()
+        self.el("#calendar-order-mode").select_option("calendar")
+        self.el("#calendar-order li").last.locator("[data-step='-1']").click()
+        self.assertEqual("Завтрак", self.el("#monitor-title").inner_text())
+        self.assertEqual(["Совещание", "Разбор"], others.locator("span").all_inner_texts())
+
+    def test_monitor_overlaps_respect_filters_and_expire(self):
+        extra = dict(HOME, id="icloud:extra")
+        bridge = dict(MEETING, id="b", calendarId=HOME["id"], subject="Прогулка",
+                      startLocal="2026-12-21T10:50", endLocal="2026-12-21T11:10")
+        last = dict(MEETING, id="c", subject="Обзор", startLocal="2026-12-21T11:00",
+                    endLocal="2026-12-21T11:30")
+        self.receive("settings", dict(secondMonitor=True, hidden=[extra["id"]],
+                                      filterMonitorCalendars=True, monitorCalendarIds=[CALENDAR["id"], extra["id"]]))
+        self.receive("state", dict(calendars=[extra, CALENDAR, HOME], events=[
+            MEETING, bridge, last, dict(bridge, id="x", calendarId=extra["id"]),
+            dict(bridge, id="y", calendarId=CALENDAR["id"], response="declined"),
+            dict(bridge, id="z", calendarId=CALENDAR["id"], allDay=True)]))
+        self.assertFalse(self.el("#monitor-others").is_visible())
+        self.assertEqual(["Прогулка", "Обзор"], self.el(".monitor-agenda strong").all_inner_texts())
+        self.receive("settings", dict(filterMonitorCalendars=False))
+        self.assertEqual(["Обзор", "Прогулка"], self.el("#monitor-others span").all_inner_texts())
+        self.assertFalse(self.el(".monitor-agenda").count())
+        self.page.clock.fast_forward(58 * 60_000)
+        self.assertEqual("Обзор", self.el("#monitor-title").inner_text())
+        self.assertEqual("до 11:10", self.el("#monitor-others time").inner_text())
+        self.page.clock.fast_forward(10 * 60_000)
+        self.assertFalse(self.el("#monitor-others").is_visible())
+        self.assertEqual("Осталось 20 мин", self.el("#monitor-countdown").inner_text())
+
+    def test_monitor_overlap_across_midnight_keeps_title_and_opens_tomorrow(self):
+        night = dict(MEETING, subject="Обзор проекта", endLocal="2026-12-22T00:30")
+        tomorrow = dict(MEETING, id="b", subject="Звонок", startLocal="2026-12-22T00:15",
+                        endLocal="2026-12-22T01:00")
+        self.receive("settings", dict(secondMonitor=True))
+        self.state(night, tomorrow)
+        self.assertEqual("до 22.12, 00:30", self.el("#monitor-time").inner_text())
+        self.assertEqual("Завтра 00:15", self.el("#monitor-others time").inner_text())
+        self.page.set_viewport_size(dict(width=1100, height=1040))
+        self.assertTrue(self.el("#monitor-title").evaluate("el => el.scrollWidth <= el.clientWidth"))
+        self.el("#monitor-others button").click()
+        self.assertIn("22 декабря", self.el("#day-title").inner_text())
+        self.assertIn("Звонок", self.el("#insp-body").inner_text())
+
+    def test_monitor_overlap_sizes_and_unlimited_list(self):
+        self.receive("settings", dict(secondMonitor=True))
+        group = [dict(MEETING, id=str(i), subject="Встреча " + str(i),
+                      startLocal="2026-12-21T10:15") for i in range(6)]
+        self.state(*group)
+        strip = self.el("#monitor-strip")
+        others = self.el("#monitor-others")
+        self.assertEqual(5, others.locator("button").count())
+        for w, h in [(1430, 1253), (1100, 600)]:
+            self.page.set_viewport_size(dict(width=w, height=h))
+            self.page.clock.run_for(100)
+            self.assertTrue(others.evaluate("el => el.scrollHeight <= el.clientHeight"))
+            self.assertTrue(strip.evaluate("el => el.scrollWidth <= el.clientWidth && el.scrollHeight <= el.clientHeight"))
+            size = "el => parseFloat(getComputedStyle(el).fontSize)"
+            self.assertGreater(self.el("#monitor-title").evaluate(size), others.locator("span").first.evaluate(size))
+        self.state(*group, *[dict(MEETING, id=str(i), subject="Название " * 25,
+                                   startLocal="2026-12-21T10:25") for i in range(6, 18)])
+        self.assertEqual(17, others.locator("button").count())
+        others.locator("button").last.click()
+        self.assertEqual("17", self.el("#events .selected").get_attribute("data-id"))
 
     def test_monitor_filter_only_changes_strip_and_survives_reload(self):
         dinner = dict(MEETING, id="d", calendarId=HOME["id"], subject="Ужин",
@@ -441,9 +551,77 @@ class DayTests(unittest.TestCase):
         self.assertAlmostEqual(viewport["y"] + 16, row["y"], delta=1)
         self.assertAlmostEqual(viewport["height"] - 32, (end - first) * row["height"], delta=1)
 
+    def test_monitor_auto_keeps_one_hour_after_last_visible_meeting(self):
+        self.page.set_viewport_size(dict(width=1430, height=1253))
+        self.receive("settings", dict(secondMonitor=True, hideMonitorNight=False))
+        last = dict(MEETING, id="last", startLocal="2026-12-21T18:30", endLocal="2026-12-21T20:00")
+        all_day = dict(MEETING, id="day", allDay=True, endLocal="2026-12-22T00:00")
+        self.state(last, MEETING, all_day)
+        self.assert_monitor_hours(9, 21)
+        self.state(dict(last, endLocal="2026-12-21T20:35"), MEETING)
+        self.assert_monitor_hours(9, 21 + 35 / 60)
+        card = self.el("#events [data-id=last]").bounding_box()
+        grid = self.el("#scroller").bounding_box()
+        hour = self.el(".hour-row").first.bounding_box()["height"]
+        self.assertAlmostEqual(hour, grid["y"] + grid["height"] - 16 - card["y"] - card["height"], delta=1)
+        toggle = self.el("#monitor-night")
+        self.assertEqual("Показать ночь", toggle.inner_text())
+        toggle.press("Enter")
+        self.assert_monitor_hours(0, 24)
+        toggle.click()
+        self.assert_monitor_hours(9, 21 + 35 / 60)
+        self.el("#monitor-range").click()
+        self.assert_monitor_hours(7, 21 + 35 / 60)
+        self.state(dict(last, endLocal="2026-12-21T20:50"))
+        self.assert_monitor_hours(7, 21 + 50 / 60)
+        self.assertFalse(self.el(".hour-label").nth(22).is_visible())
+        self.page.clock.fast_forward(11 * 3600_000)
+        self.assert_monitor_hours(17, 21 + 50 / 60)
+        self.page.clock.fast_forward(3600_000)
+        expect(self.el("#nowline")).to_be_in_viewport()
+        self.assert_monitor_hours(19, 23)
+
+    def test_monitor_auto_refits_after_dragging_last_meeting(self):
+        self.receive("settings", dict(secondMonitor=True))
+        last = dict(MEETING, canEdit=True, startLocal="2026-12-21T19:00", endLocal="2026-12-21T20:00")
+        self.state(last)
+        self.assert_monitor_hours(9, 21)
+        box = self.el("#events .ev").bounding_box()
+        x, y = box["x"] + 35, box["y"] + 10
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x, y + box["height"] / 2)
+        self.page.mouse.up()
+        edit, = self.sent("updateEvent")
+        self.assertTrue(edit["endLocal"].startswith("2026-12-21T20:30"))
+        self.state(dict(last, startLocal=edit["startLocal"], endLocal=edit["endLocal"]))
+        self.receive("updateResult", dict(ok=True, id=last["id"]))
+        self.assert_monitor_hours(9, 21.5)
+
+    def test_monitor_auto_respects_night_events_and_calendar_visibility(self):
+        self.receive("settings", dict(secondMonitor=True))
+        self.el("#day-next").click()
+        self.assert_monitor_hours(7, 22)
+        early = dict(MEETING, startLocal="2026-12-22T04:45", endLocal="2026-12-22T05:15")
+        late = dict(MEETING, id="late", calendarId=HOME["id"],
+                    startLocal="2026-12-22T23:15", endLocal="2026-12-23T01:30")
+        evening = dict(MEETING, id="eve", startLocal="2026-12-22T19:00", endLocal="2026-12-22T20:00")
+        self.receive("state", dict(calendars=[CALENDAR, HOME], events=[early, late, evening]))
+        self.assert_monitor_hours(4, 24)
+        for card in self.el("#events .ev").all():
+            expect(card).to_be_in_viewport(ratio=0.99)
+        self.el("#toggle-sidebar").click()
+        self.el('.cal-row[data-cal="icloud:home"]').click()
+        self.assert_monitor_hours(4, 21)
+        self.el('.cal-row[data-cal="icloud:home"]').click()
+        self.assert_monitor_hours(4, 24)
+        self.el("#day-next").click()
+        expect(self.el("#events [data-id=late]")).to_be_in_viewport(ratio=0.99)
+        self.assert_monitor_hours(0, 2.5)
+
     def test_monitor_night_toggle_fits_tomorrow_and_keeps_boundary_titles(self):
         self.page.set_viewport_size(dict(width=1430, height=1253))
-        self.receive("settings", dict(secondMonitor=True))
+        self.receive("settings", dict(secondMonitor=True, hideMonitorNight=True, expandMonitorHours=True))
         self.el("#day-next").click()
         def event(key, start, end):
             return dict(MEETING, id=key, startLocal="2026-12-22T" + start, endLocal="2026-12-22T" + end)
@@ -466,7 +644,14 @@ class DayTests(unittest.TestCase):
         toggle.click()
         self.assert_monitor_hours(0, 24)
         self.assertEqual(4, self.el("#events .ev:visible").count())
-        self.assertFalse(self.sent("saveSettings")[-1]["hideMonitorNight"])
+        saved = self.sent("saveSettings")[-1]
+        self.assertTrue(saved["expandMonitorHours"] and saved["hideMonitorNight"])
+        self.page.reload()
+        self.receive("settings", saved)
+        self.el("#day-next").click()
+        self.assert_monitor_hours(0, 24)
+        self.el("#monitor-night").click()
+        self.assert_monitor_hours(7, 22)
 
     def test_monitor_night_settings_survive_restart_without_changing_day(self):
         self.receive("settings", dict(zoom=1.25))
@@ -474,7 +659,8 @@ class DayTests(unittest.TestCase):
         self.receive("accounts", {})
         self.el(".settings-nav [data-section=monitor]").click()
         start, end = self.el("#monitor-day-start"), self.el("#monitor-day-end")
-        self.assertTrue(start.is_disabled() and end.is_disabled())
+        self.assertTrue(start.is_hidden() and end.is_hidden())
+        self.assertTrue(self.el("#monitor-auto-note").is_visible())
         self.el("#monitor-hide-night").check()
         start.select_option("8")
         end.select_option("21")
@@ -540,6 +726,7 @@ class DayTests(unittest.TestCase):
         self.assertFalse(self.sent("createEvent"))
 
     def test_monitor_full_day_and_time_search(self):
+        self.receive("settings", dict(expandMonitorHours=True))
         self.el("[data-view=monitor]").click()
         self.assertGreater(self.page.evaluate("scroller.scrollTop"), 0)
         self.el("#monitor-range").click()

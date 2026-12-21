@@ -13,7 +13,10 @@ public sealed record UiSettings
     public bool InspectorPinned { get; init; } = true;
     public bool SidebarCollapsed { get; init; }
     public bool SecondMonitor { get; init; }
+    // С 1.3.7 HideMonitorNight означает фиксированный интервал. Его границы
+    // сохраняются и при раскрытии суток, и при возврате к автоподбору.
     public bool HideMonitorNight { get; init; }
+    public bool ExpandMonitorHours { get; init; }
     public int MonitorDayStart { get; init; } = 7;
     public int MonitorDayEnd { get; init; } = 22;
 

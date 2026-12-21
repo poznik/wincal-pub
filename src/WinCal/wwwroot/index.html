@@ -118,7 +118,7 @@
           <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
             <path d="M14.4 9.5A6.6 6.6 0 0 1 6.5 1.6a6.5 6.5 0 1 0 7.9 7.9Z"/>
           </svg>
-          <span id="monitor-night-label">Скрыть ночь</span>
+          <span id="monitor-night-label">Показать ночь</span>
         </button>
         <button class="monitor-only pill" id="monitor-range">Весь день</button>
         <button class="circ" id="day-prev" aria-label="Предыдущий день">‹</button>
@@ -234,6 +234,7 @@
       <time id="monitor-clock"></time>
       <div id="monitor-status"></div>
     </div>
+    <div id="monitor-others" role="group" aria-label="Пересекающиеся встречи"></div>
     <button id="monitor-event" disabled>
       <span id="monitor-countdown"></span>
       <span class="monitor-line"><span id="monitor-title"></span><time id="monitor-time"></time></span>
@@ -279,7 +280,8 @@
 
       <div class="settings-content" data-section="monitor" hidden>
         <div id="monitor-hours">
-          <label><input type="checkbox" id="monitor-hide-night">Скрывать ночные часы</label>
+          <label><input type="checkbox" id="monitor-hide-night">Задать границы дня вручную</label>
+          <div class="dialog-note" id="monitor-auto-note">Сетка учитывает ночные встречи. После последней остаётся свободный час, если до полуночи хватает времени.</div>
           <div class="monitor-interval">
             <label for="monitor-day-start">Показывать с</label>
             <select id="monitor-day-start"></select>
@@ -293,7 +295,7 @@
           <option value="selected">Только выбранные календари</option>
         </select>
         <div id="monitor-calendars" class="calendar-list" role="group" aria-label="Календари для нижней панели" hidden></div>
-        <div class="dialog-note">Выбор влияет только на ближайшее событие и отсчёт внизу. Скрытые календари в панели не показываются.</div>
+        <div class="dialog-note">Выбор влияет только на нижнюю панель. При пересечении встреч крупнее показана первая по порядку календарей. Скрытые календари пропускаются.</div>
       </div>
 
       <div class="settings-content" data-section="notifications" hidden>

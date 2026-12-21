@@ -70,8 +70,7 @@ def main():
             page.screenshot(path=OUTPUT / f"{name}.png", animations="disabled")
 
         receive("theme", dict(dark=False))
-        receive("settings", dict(zoom=1.05, orderByCalendar=True, calendarOrder=[c["id"] for c in CALENDARS],
-                                 hideMonitorNight=True, monitorDayStart=8, monitorDayEnd=20))
+        receive("settings", dict(zoom=1.05, orderByCalendar=True, calendarOrder=[c["id"] for c in CALENDARS]))
         receive("state", dict(calendars=CALENDARS, events=EVENTS, shownDate=DAY))
         receive("syncStatus", dict(sources=[dict(group=g, lastSuccessUtc=NOW.isoformat())
                                            for g in ("Exchange", "iCloud")]))
@@ -79,11 +78,18 @@ def main():
         page.locator("#scroller").evaluate("s => s.scrollTop = 7.75 * HOUR")
         capture("day")
 
+        # Обе встречи уже идут, поэтому внизу видны и основная, и параллельная.
+        monitor_now = NOW.replace(hour=14, minute=42)
+        page.clock.set_fixed_time(monitor_now)
+        receive("syncStatus", dict(sources=[dict(group=g, lastSuccessUtc=monitor_now.isoformat())
+                                           for g in ("Exchange", "iCloud")]))
+        page.set_viewport_size({"width": 1800, "height": 1150})
         page.locator("[data-view=monitor]").click()
-        page.locator("#monitor-range").click()
         receive("theme", dict(dark=True))
+        page.locator("#monitor-others button").first.wait_for(timeout=3000)
         capture("monitor")
 
+        page.set_viewport_size({"width": 1420, "height": 1030})
         receive("theme", dict(dark=False))
         page.locator("[data-view=year]").click()
         capture("year")
