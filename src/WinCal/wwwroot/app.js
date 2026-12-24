@@ -496,7 +496,7 @@ function renderYear() {
 const yearShown = () => document.body.classList.contains('year-view');
 
 function setView(view) {
-  document.querySelectorAll('.segmented button').forEach(button => {
+  document.querySelectorAll('[data-view]').forEach(button => {
     button.classList.toggle('on', button.dataset.view === view);
     button.setAttribute('aria-pressed', String(button.dataset.view === view));
   });
@@ -509,7 +509,7 @@ function setView(view) {
   else relayout();
 }
 
-document.querySelectorAll('.segmented button').forEach(button => {
+document.querySelectorAll('[data-view]').forEach(button => {
   button.addEventListener('click', () => {
     const view = button.dataset.view;
     if (view !== 'year' && settings.secondMonitor !== (view === 'monitor')) {
@@ -545,6 +545,7 @@ function renderDay() {
   }
   $('day-title').innerHTML =
     `<b>${d.getDate()} ${MONTHS[d.getMonth()]}</b> <span>${d.getFullYear()} г.</span>`;
+  $('day-title').classList.toggle('this-year', d.getFullYear() === new Date().getFullYear());
   $('day-weekday').textContent = WEEKDAYS[d.getDay()];
 
   const monthTitle = `${MONTHS_NOM[d.getMonth()]} ${d.getFullYear()} г.`;
@@ -625,17 +626,25 @@ function eventHours(e) {
 // Проверяем реальный текст: две встречи одной ширины могут требовать
 // разной раскладки. Читаем размеры всей группы перед каждой сменой стиля.
 function fitEventTitles(cards) {
-  for (const card of cards) card.classList.remove('fit-title', 'title-only', 'hide-details');
+  for (const card of cards) {
+    card.classList.remove('fit-title', 'title-only');
+    for (const detail of card.querySelectorAll('.ev-sub[hidden]')) detail.hidden = false;
+  }
   const tight = [];
   const clippedDetails = [];
   for (const card of cards) {
     const title = card.querySelector('.ev-title');
-    const height = card.clientHeight;
+    const { height, bottom } = card.getBoundingClientRect();
     if (!height) continue;
-    if (title.scrollWidth <= title.clientWidth && title.offsetTop + title.offsetHeight <= height + 1) {
-      const detail = card.querySelector('.ev-sub');
-      if (monitor.active && detail && detail.offsetTop + detail.offsetHeight > height + 1)
-        clippedDetails.push(card);
+    // В коротких карточках единственная строка центрируется с переменным отступом.
+    const padding = card.classList.contains('short') ? 0 : parseFloat(getComputedStyle(card).paddingBottom);
+    const limitY = bottom - padding;
+    if (title.scrollWidth <= title.clientWidth && title.getBoundingClientRect().bottom <= limitY) {
+      // Время окончания может поместиться, даже если адрес уйдёт за край.
+      for (const detail of card.querySelectorAll('.ev-sub')) {
+        const rect = detail.getBoundingClientRect();
+        if (rect.height && rect.bottom > limitY) clippedDetails.push(detail);
+      }
       continue;
     }
     // Оставляем по 2 пикселя с краёв. При высоте от 28 пикселей сохраняем
@@ -647,7 +656,7 @@ function fitEventTitles(cards) {
     const step = Math.min(rowLimit, Math.round(size * 1.08));
     tight.push({ card, size, step, rows: Math.floor(available / step) });
   }
-  for (const card of clippedDetails) card.classList.add('hide-details');
+  for (const detail of clippedDetails) detail.hidden = true;
   for (const { card, size, step, rows } of tight) {
     card.style.setProperty('--title-size', size + 'px');
     card.style.setProperty('--title-step', step + 'px');
@@ -707,14 +716,14 @@ function renderEvents() {
     layer.insertAdjacentHTML('beforeend', `
       <div class="ev ${stateClass(e)} ${e.id === selectedId ? 'selected' : ''}" data-id="${esc(e.id)}"
            title="${start} — ${end}&#10;${esc(e.subject)}"
-           style="--c:${esc(color)}; --bg:${tint(color)}; --from:${e.fromMin}">
+           data-end="${e.toMin}" style="--c:${esc(color)}; --bg:${tint(color)}; --from:${e.fromMin}">
         <div class="ev-guides" aria-hidden="true">
           ${eventHours(e)}
           <div class="ev-now-mask"><span class="ev-now"></span></div>
         </div>
         ${e.recurring ? `<span class="ev-repeat">${ICON_REP}</span>` : ''}
         <div class="ev-content">
-          <time class="ev-start">${start}</time>
+          <time class="ev-start">${start}<span class="ev-till">–${end}</span></time>
           <div class="ev-details">
             <div class="ev-title">${esc(e.subject)}</div>
             ${sub.join('')}
@@ -728,6 +737,7 @@ function renderEvents() {
 
   renderAllDay(visible.filter(e => e.allDay));
   positionEvents(segments);
+  markPast();
   applyDeletingMarks();
   planner.render();
 }
@@ -745,7 +755,7 @@ function renderAllDay(list) {
   $('allday').classList.toggle('empty', list.length === 0);
 }
 
-// Сетка и нижняя панель одинаково группируют встречи по времени начала.
+// Группируем встречи по времени начала.
 // Продлеваем группу при каждом пересечении. Касание границ её не продлевает.
 function* overlapGroups(sorted) {
   let group = [], end = null;
@@ -797,7 +807,12 @@ function layout(list) {
       e._col = col;
       width = Math.max(width, col + 1);
     }
-    for (const e of cluster) e._cols = width;
+    for (const e of cluster) {
+      e._cols = width;
+      // Сколько колонок занять на втором мониторе, если справа никто не мешает.
+      e._span = Math.min(width, ...cluster.filter(o => o._col > e._col && o.start < e.end && o.end > e.start)
+        .map(o => o._col)) - e._col;
+    }
   }
 
   return sorted;
@@ -818,8 +833,9 @@ function positionEvents(segments = layout(timedSegments(visibleEvents()))) {
     el.style.top = y(e.fromMin) + 'px';
     el.style.height = Math.min(h, y(1440 - e.fromMin)) + 'px';
     el.style.left = `${width * (e._col || 0)}%`;
-    el.style.width = `calc(${width}% - 4px)`;
-    el.classList.toggle('short', h < (monitor.active ? 51 : 36));
+    el.style.width = `calc(${width * (monitor.active ? e._span || 1 : 1)}% - 4px)`;
+    el.classList.toggle('short', h < (monitor.active ? 44 : 36));
+    el.classList.toggle('snug', monitor.active && h >= 44 && h < 62);
     el.classList.toggle('compact', monitor.active && h < 24);
     el.classList.toggle('tiny', h < 14);
     el.classList.toggle('outside-hours', daytime && (e.toMin <= from || e.fromMin >= to));
@@ -1494,6 +1510,12 @@ function relayout(anchor = null) {
   else if (anchor) scrollTo(anchor.minute / 60 * HOUR - anchor.offset);
 }
 
+// На втором мониторе законченные встречи приглушены, идущая остаётся яркой.
+function markPast(now = new Date()) {
+  layer.querySelectorAll('.ev').forEach(el =>
+    el.classList.toggle('past', monitor.active && isToday() && el.dataset.end <= minutesOf(now)));
+}
+
 function drawNow() {
   const now = new Date();
   const first = monitor.active ? monitor.firstHour() : 0;
@@ -1503,6 +1525,7 @@ function drawNow() {
   nowline.classList.toggle('outside-hours', monitor.active && !monitor.withinDay(now));
   grid.style.setProperty('--now-y', y(minutesOf(now)) + 'px');
   nowline.querySelector('b').textContent = hhmm(now);
+  markPast(now);
   grid.querySelectorAll('.hour-label').forEach((label, hour) => {
     // В нижнее поле может попасть часть подписи следующего часа.
     label.parentElement.classList.toggle('outside-hours', hour > end);
@@ -1650,7 +1673,12 @@ scroller.addEventListener('scroll', () => {
   if (moveDrag?.phase === 'drag') dragTo();
   if (scroller.scrollTop === plannedScroll) return;
   plannedScroll = null;
-  grid.classList.remove('daytime');
+  if (grid.classList.contains('daytime')) {
+    grid.classList.remove('daytime');
+    // При ручной прокрутке возвращаются детали пограничных встреч.
+    // Размер самих карточек при этом не меняется, ResizeObserver не сработает.
+    fitEventTitles(layer.querySelectorAll('.crosses-hours'));
+  }
   autoCenter = false;
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => {

@@ -343,7 +343,7 @@ body.dark .mini-grid .picked { background: rgba(255, 255, 255, .18); }
 .ev.short .ev-content { font-size: min(1em, max(12px, 100cqh)); line-height: 1; }
 .ev.short .ev-repeat { display: flex; top: 50%; transform: translateY(-50%); }
 .ev.short .ev-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ev.short .ev-sub { display: none; }
+.ev.short .ev-sub, .ev-sub[hidden] { display: none; }
 .ev.compact { padding-block: 2px; }
 #events .ev.tiny { font-size: 11px; padding-block: 0; }
 

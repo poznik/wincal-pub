@@ -8,14 +8,17 @@ const monitor = (() => {
   let lastDay = null;
   let timeline = [];
   let upcoming = [];
-  let featured = [];
+  let current = null;
+  let next = null;
 
   function switchTo(on) {
     if (on === active) return;
     active = on;
     document.body.classList.toggle('monitor-view', on);
     const mini = document.querySelector('.mini');
-    document.querySelector(on ? '.inspector' : '.sidebar').append(mini);
+    // Список встреч нужен чаще месяца, поэтому он ближе к полосе и основному экрану.
+    if (on) document.querySelector('.inspector').prepend(mini);
+    else document.querySelector('.sidebar').append(mini);
     toggleCalendars(false);
     lastDay = null;
     resetRange();
@@ -71,7 +74,7 @@ const monitor = (() => {
   function firstHour() {
     const now = new Date();
     const start = startHour(now);
-    if (fullDay || !isToday() || !withinDay(now)) return start;
+    if (fullDay || settings.expandMonitorHours || !isToday() || !withinDay(now)) return start;
     return clamp(Math.floor((minutesOf(now) - 15) / 60), start, Math.max(start, Math.floor(endHour(now) - 4)));
   }
 
@@ -82,18 +85,34 @@ const monitor = (() => {
     return Math.max(!auto && start > startHour() ? 42 : 10, height);
   }
 
+  // На другой день и вне заданных часов «остаток дня» совпадает со «всем днём».
   function renderRange(now) {
-    $('monitor-range').hidden = !isToday() || !withinDay(now);
-    $('monitor-range').textContent = fullDay ? 'К текущему часу' : 'Весь день';
-    const hide = !settings.expandMonitorHours;
-    const count = hide && settings.hideMonitorNight ? timedSegments(visibleEvents()).filter(e =>
+    const rest = isToday() && withinDay(now);
+    const range = settings.expandMonitorHours ? 'full' : fullDay || !rest ? 'day' : 'rest';
+    for (const button of $('monitor-range').children) {
+      button.classList.toggle('on', button.dataset.range === range);
+      button.setAttribute('aria-pressed', String(button.dataset.range === range));
+    }
+    const [restButton, , fullButton] = $('monitor-range').children;
+    restButton.hidden = !rest;
+    // При границах, заданных вручную, подсказываем, сколько встреч за ними осталось.
+    const count = settings.hideMonitorNight && !settings.expandMonitorHours ? timedSegments(visibleEvents()).filter(e =>
       e.fromMin < startHour() * 60 || e.toMin > endHour() * 60).length : 0;
-    $('monitor-night').classList.toggle('active', hide);
-    $('monitor-night-label').textContent = hide ? 'Показать ночь' + (count ? ` · ${count}` : '') : 'Скрыть ночь';
-    const interval = `${pad(settings.monitorDayStart)}:00–${pad(settings.monitorDayEnd)}:00`;
-    $('monitor-night').title = hide
-      ? 'Показать все 24 часа' + (count ? `. Встреч за пределами ${interval} — ${count}` : '')
-      : settings.hideMonitorNight ? `Оставить часы ${interval}` : 'Подобрать часы по встречам';
+    fullButton.textContent = '24 часа' + (count ? ` · ${count}` : '');
+    fullButton.title = count ? `Встреч за пределами ${pad(settings.monitorDayStart)}:00–${pad(settings.monitorDayEnd)}:00 — ${count}` : '';
+  }
+
+  function setRange(range) {
+    const expand = range === 'full';
+    fullDay = range === 'day';
+    if (settings.expandMonitorHours !== expand) {
+      settings.expandMonitorHours = expand;
+      saveSettings();
+    }
+    autoCenter = true;
+    clearTimeout(idleTimer);
+    relayout();
+    planner.render();
   }
 
   function showHoursSettings() {
@@ -111,8 +130,7 @@ const monitor = (() => {
     saveSettings();
     showHoursSettings();
     if (!active) return;
-    // «Показать ночь» открывает в том числе уже прошедшие утренние часы.
-    fullDay = settings.expandMonitorHours;
+    fullDay = false;
     autoCenter = true;
     clearTimeout(idleTimer);
     renderRange(new Date());
@@ -123,8 +141,7 @@ const monitor = (() => {
     // В отличие от сетки, события на полосе не зависят от выбранного месяца.
     timeline = (s.monitorEvents ?? s.events ?? [])
       .filter(e => !e.allDay && e.response !== 'declined')
-      .map(e => ({ ...e, start: new Date(e.startLocal), end: new Date(e.endLocal) }))
-      .sort((a, b) => a.start - b.start || a.end - b.end);
+      .map(e => ({ ...e, start: new Date(e.startLocal), end: new Date(e.endLocal) }));
   }
 
   function duration(ms) {
@@ -132,33 +149,13 @@ const monitor = (() => {
     return [m >= 60 ? `${Math.floor(m / 60)} ч` : '', m % 60 ? `${m % 60} мин` : ''].filter(Boolean).join(' ');
   }
 
-  function eventTime(e, now, showDate = false) {
-    if (e.start > now) return (showDate && !sameDay(e.start, now) ? 'Завтра ' : '') + hhmm(e.start);
-    const date = sameDay(e.end, now) ? '' : featured.length > 1
-      ? `${pad(e.end.getDate())}.${pad(e.end.getMonth() + 1)}, `
-      : `${e.end.getDate()} ${MONTHS[e.end.getMonth()]}, `;
-    return 'до ' + date + hhmm(e.end);
+  const ANSWERS = { noreply: 'нет ответа', tentative: 'возможно' };
+
+  function endTime(e, now) {
+    return (sameDay(e.end, now) ? '' : `${e.end.getDate()} ${MONTHS[e.end.getMonth()]}, `) + hhmm(e.end);
   }
 
-  function renderOthers(others, now) {
-    const list = $('monitor-others');
-    // Сохраняем кнопки при обновлении часов, чтобы не сбрасывать фокус и прокрутку.
-    while (list.childElementCount > others.length) list.lastElementChild.remove();
-    list.style.setProperty('--rows', Math.max(1, others.length));
-    for (const [i, item] of others.entries()) {
-      let button = list.children[i];
-      if (!button) {
-        button = document.createElement('button');
-        button.append(document.createElement('time'), document.createElement('span'));
-        list.append(button);
-      }
-      button.dataset.id = item.id;
-      button.disabled = !!editing;
-      button.title = item.subject;
-      button.firstElementChild.textContent = eventTime(item, now, true);
-      button.lastElementChild.textContent = item.subject;
-    }
-  }
+  const put = (id, text) => { $(id).textContent = text; };
 
   function render(loaded, warning) {
     const now = new Date();
@@ -168,55 +165,86 @@ const monitor = (() => {
     const until = new Date(tomorrow);
     until.setDate(tomorrow.getDate() + 1);
     const ready = loaded && (!loadedFrom || loadedFrom <= now) && (!loadedTo || loadedTo >= now);
+    // Главную встречу выбирает время. При равном начале приглашение без ответа
+    // уступает остальным, дальше решает порядок календарей.
+    const rank = calendarRank(calendarOrderIds());
     upcoming = ready ? timeline.filter(item => item.end > now && item.start < until &&
-      !settings.hidden.includes(item.calendarId)) : [];
-    // Фильтруем до группировки, чтобы исключённая встреча не связала две соседние.
+      !settings.hidden.includes(item.calendarId))
+      .sort((a, b) => a.start - b.start ||
+        (a.response === 'noreply') - (b.response === 'noreply') || rank(a) - rank(b) || a.end - b.end) : [];
     const filtered = settings.filterMonitorCalendars;
-    const eligible = filtered ? upcoming.filter(item => settings.monitorCalendarIds.includes(item.calendarId)) : upcoming;
-    featured = overlapGroups(eligible).next().value ?? [];
-    const first = eligible[0];
-    // Приоритет панели всегда задаёт список календарей, даже если сетка упорядочена по времени.
-    if (featured.length > 1) {
-      const rank = calendarRank(calendarOrderIds());
-      featured.sort((a, b) => rank(a) - rank(b));
-    }
-    const e = featured[0];
-    const ongoing = e && e.start <= now;
-    const nextDay = e && e.start >= tomorrow;
-    const soon = e && !ongoing && e.start - now <= 10 * 60000;
-    $('monitor-strip').dataset.phase = ongoing ? 'live' : soon ? 'soon' : 'normal';
-    $('monitor-clock').textContent = hhmm(now);
-    let status = 'Сейчас свободно';
-    if (!first || first.start >= tomorrow) status = 'На сегодня всё';
-    if (first && first.start <= now) status = 'Идёт событие';
-    if (!isToday() || !ready || filtered || settings.hidden.length || (loadedTo && loadedTo < tomorrow) ||
-        visibleEvents().some(item => item.allDay && item.busy !== false && item.response !== 'declined'))
-      status = `Сегодня, ${today.getDate()} ${MONTHS[today.getMonth()]}`;
-    $('monitor-status').textContent = warning || status;
+    const eligible = upcoming.filter(item => !filtered || settings.monitorCalendarIds.includes(item.calendarId));
+    const live = eligible.filter(item => item.start <= now);
+    const later = eligible.slice(live.length);
+    current = live[0] ?? null;
+    next = later[0] ?? null;
+
+    put('monitor-clock', hhmm(now));
+    put('monitor-status', warning || `${today.getDate()} ${MONTHS[today.getMonth()]}`);
     $('monitor-status').classList.toggle('warning', !!warning);
-    $('monitor-event').disabled = !e || !!editing;
-    $('monitor-event').title = e ? e.subject : '';
-    $('monitor-countdown').textContent = !e ? '' : ongoing ? 'Осталось ' + duration(e.end - now) :
-      nextDay ? 'Завтра, ' + tomorrow.getDate() + ' ' + MONTHS[tomorrow.getMonth()] :
-      'Через ' + duration(e.start - now);
-    $('monitor-title').textContent = e ? e.subject : !ready || warning ? 'Жду обновления календарей' :
+
+    // Свободным время называем, только когда учтены все календари и события на весь день.
+    const certain = ready && !warning && isToday() && !filtered && !settings.hidden.length &&
+      (!loadedTo || loadedTo >= tomorrow) &&
+      !visibleEvents().some(item => item.allDay && item.busy !== false && item.response !== 'declined');
+    const more = live.length > 1 ? `ещё ${live.length - 1}` : '';
+    put('monitor-current-label', current
+      ? ['Сейчас, до ' + endTime(current, now), ANSWERS[current.response], more].filter(Boolean).join(' · ') : 'Сейчас');
+    put('monitor-current-title', current ? current.subject : !ready || warning ? 'Нет данных' :
+      (certain ? 'Свободно' : 'Нет встреч') + (next && next.start < tomorrow ? ' до ' + hhmm(next.start) : ''));
+    $('monitor-current').disabled = !current || !!editing;
+    $('monitor-current').title = current?.subject ?? '';
+    $('monitor-progress').hidden = !current;
+    if (current) $('monitor-progress').firstElementChild.style.width =
+      (now - current.start) / (current.end - current.start) * 100 + '%';
+
+    const wait = next && next.start - now;
+    const nextDay = next && next.start >= tomorrow && wait > 3600_000;
+    $('monitor-strip').dataset.phase = next && wait <= 10 * 60000 ? 'soon' : 'normal';
+    $('monitor-event').disabled = !next || !!editing;
+    $('monitor-event').title = next?.subject ?? '';
+    $('monitor-event').classList.toggle('empty', !next);
+    put('monitor-countdown', !next ? '' : nextDay ? 'Завтра' : 'Через ' + duration(wait));
+    put('monitor-time', next ? hhmm(next.start) : '');
+    put('monitor-title', next ? next.subject : !ready || warning ? 'Жду обновления календарей' :
       filtered && !settings.monitorCalendarIds.length ? 'Календари не выбраны' :
-      filtered ? 'В выбранных календарях нет встреч' : 'Нет ближайших встреч';
-    $('monitor-time').textContent = e ? eventTime(e, now) : '';
-    $('monitor-time').classList.toggle('with-date', !!ongoing && !sameDay(e.end, today));
-    renderOthers(featured.slice(1), now);
+      current ? 'Дальше встреч нет' :
+      filtered ? 'В выбранных календарях нет встреч' : 'Нет ближайших встреч');
+    const same = next ? later.slice(1).filter(item => +item.start === +next.start) : [];
+    const answer = next && ANSWERS[next.response];
+    put('monitor-same', [answer && answer[0].toUpperCase() + answer.slice(1),
+      same.length && 'Одновременно: ' + same.map(item => item.subject).join(', ')].filter(Boolean).join(' · '));
+    fitTitle();
     renderRange(now);
+    dayDone = ready && !warning && !settings.hidden.length;
   }
 
-  // Над месяцем показываем следующие встречи без повтора нижней полосы.
+  // Длинное название не обрезаем одной строкой, а набираем мельче в две.
+  function fitTitle() {
+    const title = $('monitor-title');
+    $('monitor-event').classList.remove('long');
+    $('monitor-event').classList.toggle('long', title.scrollWidth > title.clientWidth);
+  }
+
+  // Под месяцем все оставшиеся встречи сегодня и завтра. Те, что видны на полосе,
+  // не пропускаем: иначе список начинался бы не с ближайшей.
+  let dayDone = false;
   function agenda() {
-    const others = upcoming.filter(item => !featured.includes(item)).slice(0, 4);
-    if (!others.length) return '';
-    const today = new Date();
-    return '<section class="monitor-agenda"><h2>Дальше</h2>' + others.map(e =>
-      `<button data-plan="upcoming" data-id="${esc(e.id)}">
-        <span>${e.start <= today ? 'Идёт сейчас' : sameDay(e.start, today) ? 'Сегодня' : 'Завтра'}, ${hhmm(e.start)}</span>
-        <strong>${esc(e.subject)}</strong></button>`).join('') + '</section>';
+    const now = new Date();
+    const isTomorrow = e => e.start > now && !sameDay(e.start, now);
+    const rows = list => list.map((e, i) => {
+      const same = i && +list[i - 1].start === +e.start;
+      const color = calendars.find(c => c.id === e.calendarId)?.color ?? '#8e8e93';
+      const answer = ANSWERS[e.response];
+      return `<button data-plan="upcoming" data-id="${esc(e.id)}" title="${esc(e.subject)}${answer ? ` — ${answer}` : ''}"
+        class="${[e.start <= now && 'live', e.response === 'noreply' && 'noreply', same && 'same'].filter(Boolean).join(' ')}"
+        style="--c:${esc(color)}"><time>${hhmm(e.start)}</time><i></i><strong>${esc(e.subject)}</strong></button>`;
+    }).join('');
+    const today = upcoming.filter(e => !isTomorrow(e)), tomorrow = upcoming.filter(isTomorrow);
+    const heading = today.length ? 'Сегодня' : dayDone ? 'На сегодня всё' : '';
+    if (!heading && !tomorrow.length) return '';
+    return '<section class="monitor-agenda">' + (heading ? `<h2>${heading}</h2>` : '') + rows(today) +
+      (tomorrow.length ? '<h2>Завтра</h2>' + rows(tomorrow) : '') + '</section>';
   }
 
   function openEvent(id) {
@@ -245,19 +273,14 @@ const monitor = (() => {
       settings.monitorDayEnd = Number($('monitor-day-end').value);
       updateHours();
     });
-    $('monitor-night').addEventListener('click', () => {
-      settings.expandMonitorHours = !settings.expandMonitorHours;
-      updateHours();
+    $('monitor-range').addEventListener('click', e => {
+      const button = e.target.closest('button');
+      if (button) setRange(button.dataset.range);
     });
-    $('monitor-range').addEventListener('click', () => {
-      fullDay = !fullDay;
-      autoCenter = true;
-      clearTimeout(idleTimer);
-      relayout();
-      planner.render();
-    });
-    $('monitor-event').addEventListener('click', () => openEvent(featured[0]?.id));
-    $('monitor-others').addEventListener('click', e => openEvent(e.target.closest('button')?.dataset.id));
+    $('monitor-current').addEventListener('click', () => openEvent(current?.id));
+    $('monitor-event').addEventListener('click', () => openEvent(next?.id));
+    new ResizeObserver(() => { if (active) fitTitle(); }).observe($('monitor-strip'));
+    document.fonts.addEventListener('loadingdone', fitTitle);
     document.addEventListener('pointerdown', e => {
       if (active && win.classList.contains('show-calendars') && !e.target.closest('.sidebar, #toggle-sidebar'))
         toggleCalendars(false);

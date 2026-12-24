@@ -114,13 +114,11 @@
       <div class="day-title" id="day-title"></div>
       <div class="day-weekday" id="day-weekday"></div>
       <div class="insp-nav">
-        <button class="monitor-only pill" id="monitor-night" aria-controls="scroller">
-          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true">
-            <path d="M14.4 9.5A6.6 6.6 0 0 1 6.5 1.6a6.5 6.5 0 1 0 7.9 7.9Z"/>
-          </svg>
-          <span id="monitor-night-label">Показать ночь</span>
-        </button>
-        <button class="monitor-only pill" id="monitor-range">Весь день</button>
+        <div class="monitor-only segmented" id="monitor-range" role="group" aria-label="Часы на сетке">
+          <button data-range="rest">Остаток дня</button>
+          <button data-range="day">Весь день</button>
+          <button data-range="full">24 часа</button>
+        </div>
         <button class="circ" id="day-prev" aria-label="Предыдущий день">‹</button>
         <button class="pill" id="day-today">Сегодня</button>
         <button class="circ" id="day-next" aria-label="Следующий день">›</button>
@@ -230,14 +228,19 @@
   </aside>
 
   <footer class="monitor-only" id="monitor-strip">
-    <div class="monitor-current">
+    <div class="monitor-today">
       <time id="monitor-clock"></time>
       <div id="monitor-status"></div>
     </div>
-    <div id="monitor-others" role="group" aria-label="Пересекающиеся встречи"></div>
+    <button id="monitor-current" disabled>
+      <span id="monitor-current-label"></span>
+      <strong id="monitor-current-title"></strong>
+      <span id="monitor-progress" aria-hidden="true"><i></i></span>
+    </button>
     <button id="monitor-event" disabled>
       <span id="monitor-countdown"></span>
-      <span class="monitor-line"><span id="monitor-title"></span><time id="monitor-time"></time></span>
+      <span class="monitor-line"><time id="monitor-time"></time><span id="monitor-title"></span></span>
+      <span id="monitor-same"></span>
     </button>
   </footer>
 </div>

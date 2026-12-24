@@ -17,10 +17,10 @@ CALENDARS = [
 ]
 
 
-def event(calendar, start, end, subject, **details):
-    return dict(id=f"{calendar}-{start}", calendarId=calendar, subject=subject,
-                startLocal=f"{DAY}T{start}:00", endLocal=f"{DAY}T{end}:00",
-                response="accepted", **details)
+def event(calendar, start, end, subject, *, day=DAY, response="accepted", **details):
+    return dict(id=f"{calendar}-{day}-{start}", calendarId=calendar, subject=subject,
+                startLocal=f"{day}T{start}:00", endLocal=f"{day}T{end}:00",
+                response=response, **details)
 
 
 EVENTS = [
@@ -78,15 +78,20 @@ def main():
         page.locator("#scroller").evaluate("s => s.scrollTop = 7.75 * HOUR")
         capture("day")
 
-        # Обе встречи уже идут, поэтому внизу видны и основная, и параллельная.
-        monitor_now = NOW.replace(hour=14, minute=42)
+        # Планирование ещё идёт, а до вебинара семь минут.
+        monitor_now = NOW.replace(hour=14, minute=23)
         page.clock.set_fixed_time(monitor_now)
+        tomorrow = [
+            event("work", "09:00", "09:30", "План на день", day="2026-05-21"),
+            event("work", "11:00", "11:45", "Встреча с редакцией", day="2026-05-21", response="noreply"),
+        ]
+        receive("state", dict(calendars=CALENDARS, events=EVENTS, shownDate=DAY, monitorEvents=EVENTS + tomorrow))
         receive("syncStatus", dict(sources=[dict(group=g, lastSuccessUtc=monitor_now.isoformat())
                                            for g in ("Exchange", "iCloud")]))
         page.set_viewport_size({"width": 1800, "height": 1150})
         page.locator("[data-view=monitor]").click()
         receive("theme", dict(dark=True))
-        page.locator("#monitor-others button").first.wait_for(timeout=3000)
+        page.locator('#monitor-strip[data-phase="soon"] #monitor-progress').wait_for(timeout=3000)
         capture("monitor")
 
         page.set_viewport_size({"width": 1420, "height": 1030})

@@ -33,28 +33,34 @@ body:not(.monitor-view) .monitor-only,
 }
 .monitor-view .cal-row { height: 34px; font-size: 15px; }
 
-/* Над полосой остаётся целый месяц, даже при открытой форме события. */
+/* Месяц — справка, он наверху. Ближе к полосе и основному экрану список встреч.
+   Целый месяц виден всегда, даже при открытой форме события. */
 .monitor-view .mini {
-  --cell: clamp(24px, min(3.1vw, 4vh), 45px);
-  border-top: 1px solid var(--panel-line); padding: 12px 20px 19px; flex: none;
+  --cell: clamp(24px, min(2.4vw, 2.7vh), 40px);
+  border: 0; border-bottom: 1px solid var(--panel-line); padding: 14px 20px 14px; flex: none;
 }
-.monitor-view .mini-head { font-size: clamp(17px, 1.55vw, 23px); margin-bottom: 12px; }
+.monitor-view .mini-head { font-size: clamp(16px, 1.25vw, 21px); margin-bottom: 4px; }
 .monitor-view .mini-head b { font-weight: 600; }
-.monitor-agenda { padding: 20px 5px 0; }
-.monitor-agenda h2 { color: var(--subtle); font-size: 17px; font-weight: 550; padding: 0 8px 5px; }
+.monitor-agenda { padding: 0 4px; }
+.monitor-agenda h2 { color: var(--subtle); font-size: clamp(14px, 1.05vw, 18px); font-weight: 600; padding: 16px 8px 5px; }
 .monitor-agenda button {
-  color: var(--text); background: none; font: inherit; border: none; border-radius: 9px;
-  display: grid; gap: 5px; width: 100%; padding: 14px 8px; text-align: left;
+  color: var(--text); background: none; font: inherit; border: none; border-radius: 8px;
+  font-size: clamp(16px, 1.19vw, 21px); text-align: left; line-height: 1.25;
+  display: grid; grid-template-columns: 3.2em 4px 1fr; gap: 12px; align-items: center;
+  width: 100%; min-height: 38px; padding: 4px 8px;
 }
-.monitor-agenda button:hover { background: var(--hover); }
-.monitor-agenda span { font-size: 15px; color: var(--subtle); }
-.monitor-agenda strong {
-  font-size: clamp(16px, 1.4vw, 21px); font-weight: 550; overflow-wrap: anywhere;
-  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
-}
+.monitor-agenda button.live { background: color-mix(in srgb, var(--text) 6%, transparent); }
+.monitor-agenda button:hover { background: color-mix(in srgb, var(--text) 9%, transparent); }
+.monitor-agenda time { font-weight: 600; text-align: right; }
+/* Одинаковое время пишем один раз: пересечения видны как одна группа. */
+.monitor-agenda .same time { visibility: hidden; }
+.monitor-agenda i { height: 24px; border-radius: 2px; background: var(--c); }
+.monitor-agenda strong { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.monitor-agenda .noreply { color: var(--subtle); }
+.monitor-agenda .noreply i { background: none; border: 1.5px dashed #909096; }
 .monitor-view .mini-head b::first-letter { text-transform: uppercase; }
 .monitor-view .mini-nav { width: 34px; height: 32px; line-height: 1; font-size: 24px; }
-.monitor-view .mini-grid { font-size: clamp(15px, 1.35vw, 21px); row-gap: 3px; }
+.monitor-view .mini-grid { font-size: clamp(14px, 1.12vw, 19px); row-gap: 1px; }
 .monitor-view .mini-grid .wd { color: var(--subtle); font-size: .84em; }
 .monitor-view .mini-grid button {
   display: grid; place-items: center; width: var(--cell); height: var(--cell);
@@ -64,27 +70,31 @@ body:not(.monitor-view) .monitor-only,
 .monitor-view .mini-grid .today { background: #d93837; color: white; font-weight: 600; }
 .monitor-view .mini-grid .picked { background: var(--primary-bg); color: white; }
 @media (max-height: 860px) {
-  .monitor-agenda { padding-top: 10px; }
-  .monitor-agenda h2 { font-size: 14px; }
-  .monitor-agenda button { padding-block: 6px; gap: 2px; }
-  .monitor-agenda span { font-size: 13px; }
+  .monitor-agenda h2 { font-size: 13px; padding-top: 8px; }
+  .monitor-agenda button { font-size: 14px; min-height: 28px; padding-block: 2px; }
+  .monitor-agenda i { height: 18px; }
   .monitor-view .mini { --cell: 24px; padding-block: 5px 9px; }
   .monitor-view .mini-head { font-size: 16px; margin-bottom: 3px; }
   .monitor-view .mini-head .mini-nav { height: 24px; font-size: 18px; }
   .monitor-view .mini-grid { font-size: 14px; row-gap: 0; }
 }
 
-.monitor-view .day-head { padding: 16px 21px; }
-.monitor-view .insp-nav { align-items: center; }
-.monitor-view .insp-nav button { min-height: 32px; min-width: 32px; font-size: 15px; }
-.monitor-view .insp-nav .circ { font-size: 21px; }
-.monitor-view #monitor-night { display: flex; align-items: center; gap: 6px; }
-.monitor-view #monitor-night, #monitor-range { white-space: nowrap; }
-.monitor-view .insp-nav #monitor-night.active { color: var(--action); background: color-mix(in srgb, var(--action) 11%, transparent); }
-.monitor-view #day-prev { margin-left: 12px; }
-@media (min-width: 1211px) and (max-width: 1280px) {
-  .monitor-view .day-title { font-size: 30px; }
+/* Дата одной строкой: год нужен, только если он не текущий. */
+.monitor-view .day-head { display: flex; flex-wrap: wrap; gap: 8px; padding: 14px 20px 14px 24px; }
+.monitor-view .day-head :is(.day-title, .day-weekday) {
+  font-size: clamp(22px, 1.96vw, 34px); font-weight: 700; letter-spacing: -.02em; margin: 0; color: var(--text);
 }
+.monitor-view .day-weekday { order: -1; }
+.monitor-view .day-weekday::first-letter { text-transform: uppercase; }
+.monitor-view .day-weekday::after { content: ','; }
+.monitor-view .day-title.this-year span { display: none; }
+.monitor-view .insp-nav { align-items: center; margin-left: auto; }
+.monitor-view .insp-nav > button { min-height: 32px; min-width: 32px; font-size: 14px; }
+.monitor-view .insp-nav .circ { font-size: 21px; }
+.monitor-view #monitor-range { margin-right: 10px; }
+#monitor-range button { font-size: 14px; padding: 5px 12px; white-space: nowrap; }
+#monitor-range button[hidden] { display: none; }
+#monitor-range button:hover:not(.on) { background: none; color: var(--action); }
 #monitor-hours { margin: 10px 0 14px; border-bottom: 1px solid var(--panel-line); padding-bottom: 14px; }
 #monitor-hours label { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); margin: 0; }
 #monitor-hide-night { width: 15px; height: 15px; accent-color: var(--primary-bg); }
@@ -102,24 +112,53 @@ body:not(.monitor-view) .monitor-only,
 .monitor-view .daytime .outside-hours:not(.dragging, .moving) { visibility: hidden; }
 .monitor-view .daytime .crosses-hours { overflow: clip; }
 .monitor-view .daytime .crosses-hours .ev-content { position: sticky; inset-block: 4px; }
-.monitor-view .daytime .crosses-hours .ev-sub,
-.monitor-view .ev.hide-details .ev-sub { display: none; }
+.monitor-view .daytime .crosses-hours .ev-sub { display: none; }
+/* Линия «сейчас» продолжается на карточках и обходит подписи, как в «Дне». */
 .monitor-view .nowline { z-index: 0; border-width: 2px; }
-.monitor-view .nowline b { font-size: 17px; padding: 5px 7px; background: #d93837; }
-.monitor-view .ev-now { display: none; }
-.monitor-view .ev { font-size: clamp(17px, 1.45vw, 23px); padding-inline: 14px 24px; }
-.monitor-view .ev-title { font-weight: 600; overflow-wrap: anywhere; }
-.monitor-view .ev:not(.short):not(.allday-item) { padding-top: 7px; }
-.monitor-view .ev-sub { font-size: .79em; }
+.monitor-view .ev-now { border-width: 2px; }
+.monitor-view .nowline b { font-size: 16px; padding: 5px 7px; background: #d93837; }
+
+/* Время отдельной строкой, название под ним на всю ширину: при пяти колонках
+   слова остаются целыми. Делим только очень длинные. */
+.monitor-view .events .ev { font-size: clamp(16px, 1.19vw, 22px); line-height: 1.22; padding: 8px 8px 4px 15px; }
+.monitor-view .ev::before { left: 4px; top: 4px; bottom: 4px; width: 4px; }
+.monitor-view .ev-content { flex-direction: column; gap: 1px; }
+.monitor-view .ev-start { font-size: .83em; font-weight: 600; }
+.ev-till, .monitor-view .ev-end { display: none; }
+.monitor-view .ev-till { display: inline; }
+.monitor-view .ev:has(.ev-repeat) .ev-content { max-width: 100%; }
+.monitor-view .ev-details { max-width: 100%; overflow-wrap: break-word; }
+.monitor-view .ev-title { font-weight: 600; letter-spacing: -.01em; hyphens: auto; hyphenate-limit-chars: 15 5 5; }
+.monitor-view .ev-sub { font-size: .83em; margin-top: 4px; }
 .monitor-view .ev-sub svg { width: 14px; height: 14px; }
-.monitor-view .ev.compact { font-size: 13px; }
-.monitor-view .dense .ev.compact { font-size: 11px; }
+.monitor-view .events .ev.snug { font-size: 15px; padding-block: 5px 2px; }
+.monitor-view .ev.snug .ev-content { gap: 0; }
+.monitor-view .ev.past { opacity: .55; }
+/* В одну строку помещается только начало. */
+.monitor-view .events .ev.short { font-size: 15px; padding-block: 4px; }
+.monitor-view .ev.short .ev-content { flex-direction: row; gap: .48em; }
+.monitor-view .ev.short .ev-start { font-size: 1em; }
+.monitor-view .ev.short:has(.ev-repeat) .ev-content { max-width: calc(100% - 15px); }
+.monitor-view :is(.short, .fit-title) .ev-till { display: none; }
+.monitor-view .events .ev.compact { font-size: 13px; padding-block: 2px; }
+.monitor-view .dense .events .ev.compact { font-size: 11px; }
+.monitor-view .events .ev.tiny { padding-block: 0; }
+.monitor-view .events .ev.fit-title { padding: 2px 5px 2px 14px; line-height: var(--title-step); font-size: var(--title-size); }
+
+/* Штриховка по-прежнему означает ответ, но не спорит с текстом. */
+.monitor-view:not(.dark) .ev.noreply:not(.selected) {
+  background: repeating-linear-gradient(45deg, #f8f8f9 0 6px, #f0f0f2 6px 12px);
+}
+.monitor-view:not(.dark) .ev.tentative:not(.selected) {
+  background: repeating-linear-gradient(45deg, var(--bg) 0 6px, color-mix(in srgb, var(--c) 21%, #fff) 6px 12px);
+}
+.monitor-view .ev.noreply:not(.selected)::before { background: #a5a5aa; }
 @media (max-height: 860px) {
   .monitor-view .day-head { padding-block: 5px; }
   .monitor-view .hour-label { font-size: 13px; }
 }
 
-/* Главный ориентир расположен у стыка экранов. Время справа не сокращаем. */
+/* Правый край ближе всего к основному экрану, поэтому там следующая встреча. */
 .monitor-view #monitor-strip {
   --accent: #58458d;
   --clock-bg: #e1eeff;
@@ -127,11 +166,12 @@ body:not(.monitor-view) .monitor-only,
   --event-bg: #e9e5fa;
   --highlight: #ffffffab;
   grid-column: 1 / -1; grid-row: 3; min-width: 0;
-  display: flex; align-items: center; justify-content: space-between; gap: 32px;
-  background: linear-gradient(106deg, var(--clock-bg) -9%, var(--middle-bg) 36% 49%, var(--event-bg) 106%);
+  display: grid; grid-template-columns: minmax(max-content, 14.3vw) minmax(0, 28vw) minmax(0, 1fr);
+  align-items: center; gap: clamp(16px, 2vw, 40px);
+  background: linear-gradient(106deg, var(--clock-bg) -9%, var(--middle-bg) 34% 48%, var(--event-bg) 100%);
   border-top: 1px solid var(--panel-line);
   box-shadow: inset 0 1px var(--highlight);
-  padding: 0 clamp(24px, 2.4vw, 42px);
+  padding: 0 clamp(20px, 2.25vw, 42px);
 }
 .monitor-view.dark #monitor-strip {
   --clock-bg: #203147;
@@ -141,42 +181,46 @@ body:not(.monitor-view) .monitor-only,
   --accent: #cdbfff;
 }
 .monitor-view #monitor-strip[data-phase=soon] { --event-bg: var(--notice-bg); --accent: var(--notice-fg); }
-.monitor-view #monitor-strip[data-phase=live] { --event-bg: #c7efdf; --accent: #196442; }
-.monitor-view.dark #monitor-strip[data-phase=live] { --event-bg: #214f43; --accent: #a1e7c1; }
-.monitor-current { flex: none; max-width: 34%; }
-#monitor-clock { font-size: clamp(42px, min(5vw, 6vh), 78px); letter-spacing: -.04em; line-height: 1.12; }
-#monitor-status { font-size: clamp(16px, 1.5vw, 24px); color: var(--subtle); margin-top: 4px; }
-#monitor-status.warning { color: var(--notice-fg); font-size: 16px; font-weight: 500; }
+#monitor-clock { display: block; font-size: clamp(42px, min(4.75vw, 6vh), 78px); letter-spacing: -.04em; line-height: 1.05; }
+#monitor-status, #monitor-current-label, #monitor-same {
+  font-size: clamp(14px, min(1.19vw, 1.9vh), 22px); font-weight: 500; color: var(--subtle);
+}
+#monitor-status { margin-top: 4px; }
+#monitor-status.warning { color: var(--notice-fg); font-size: 14px; width: min-content; min-width: 100%; }
 #monitor-strip button {
   color: inherit; font: inherit; background: none; border: none; border-radius: 6px; min-width: 0;
+  display: grid; justify-items: start; text-align: left;
 }
-#monitor-strip button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-#monitor-event { text-align: right; padding: 6px 0; }
-#monitor-event:enabled:hover #monitor-title, #monitor-others button:enabled:hover span {
+#monitor-strip button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#monitor-strip button:enabled:hover :is(#monitor-title, #monitor-current-title) {
   text-decoration: underline; text-underline-offset: .1em; text-decoration-thickness: 1px;
 }
-#monitor-countdown { color: var(--accent); font-size: clamp(22px, min(2.4vw, 3vh), 38px); font-weight: 550; }
+#monitor-strip button > * { max-width: 100%; }
+#monitor-current-label, #monitor-current-title, #monitor-same, #monitor-title {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#monitor-strip #monitor-current { border-left: 1px solid var(--panel-line); border-radius: 0; padding-left: clamp(14px, 1.8vw, 32px); }
+#monitor-current-title { font-size: clamp(18px, min(1.82vw, 2.6vh), 34px); font-weight: 600; letter-spacing: -.015em; line-height: 1.3; }
+#monitor-progress {
+  width: 100%; height: 5px; margin-top: 8px; border-radius: 3px; overflow: hidden;
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+#monitor-progress[hidden] { display: none; }
+#monitor-progress i { display: block; height: 100%; background: #2f8f63; }
+#monitor-strip #monitor-event { justify-items: end; text-align: right; }
+#monitor-countdown { color: var(--accent); font-size: clamp(18px, min(2.1vw, 2.6vh), 36px); font-weight: 600; line-height: 1.2; }
 .monitor-line {
-  display: flex; align-items: baseline; justify-content: flex-end; gap: 24px; margin-top: 4px;
-  font-size: clamp(30px, min(3.45vw, 4vh), 56px); font-weight: 650; letter-spacing: -.025em;
+  display: flex; align-items: baseline; justify-content: flex-end; gap: .35em; min-width: 0; line-height: 1.2;
+  font-size: clamp(26px, min(3.36vw, 4vh), 56px); font-weight: 700; letter-spacing: -.03em;
 }
-#monitor-title, #monitor-others span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#monitor-time, #monitor-others time { flex: none; color: var(--accent); font-weight: 500; }
-#monitor-time:empty { display: none; }
-
-/* Между часами и крупным названием. Для большой группы уплотняем строки,
-   затем оставляем прокрутку без ограничения числа встреч. */
-#monitor-others:empty { display: none; }
-#monitor-others:not(:empty) + #monitor-event { flex: 1 1 58%; }
-#monitor-others {
-  flex: 1 1 42%; min-width: 0; max-width: max-content; max-height: calc(100% - 12px);
-  overflow-y: auto; scrollbar-width: thin;
-  border-left: 1px solid var(--panel-line); padding-left: 24px;
-  --row-size: clamp(18px, min(1.8vw, 2.1vh), 30px);
-  font-size: max(14px, min(var(--row-size), (var(--strip-height) - 16px) / var(--rows) / 1.3));
-  font-weight: 550; line-height: 1.3;
+#monitor-title { min-width: 0; padding-bottom: .04em; }
+#monitor-time { flex: none; color: var(--accent); font-weight: 500; }
+#monitor-time:empty, #monitor-same:empty, #monitor-countdown:empty { display: none; }
+/* Время и название одной строкой текста, чтобы время не отрывалось от начала. */
+#monitor-event.long .monitor-line {
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere;
+  font-size: clamp(18px, min(2.24vw, 2.6vh), 38px); line-height: 1.15; padding-bottom: .1em;
 }
-#monitor-others button {
-  display: flex; align-items: baseline; gap: .6em; width: 100%; text-align: left;
-}
-#monitor-others:not(:empty) + #monitor-event #monitor-time.with-date { font-size: .67em; }
+#monitor-event.long :is(#monitor-title, #monitor-time) { display: inline; white-space: normal; }
+#monitor-event.long #monitor-time { margin-right: .35em; }
+#monitor-event.empty .monitor-line { font-size: clamp(16px, 1.5vw, 26px); font-weight: 500; letter-spacing: 0; color: var(--subtle); }

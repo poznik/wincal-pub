@@ -88,7 +88,7 @@ public class MonitorTests
             Subject = "План", Body = "Описание", StartUtc = day.AddHours(start).ToUniversalTime(),
             EndUtc = day.AddHours(end).ToUniversalTime(),
         };
-        var ongoing = Item(-1, 1);
+        var ongoing = Item(-1, 1) with { MyResponse = ResponseKind.NoResponse };
         var tomorrow = Item(47, 49);
         var list = UiMapper.MonitorEvents([
             Item(-1, 0), ongoing, Item(0, 24) with { AllDay = true },
@@ -99,6 +99,7 @@ public class MonitorTests
         Assert.Equal(ongoing.Key, data[0].GetProperty("id").GetString());
         Assert.Equal(tomorrow.Key, data[1].GetProperty("id").GetString());
         Assert.False(data[0].TryGetProperty("body", out _));
+        Assert.Equal("noreply", data[0].GetProperty("response").GetString());
         Assert.Equal("2027-01-01T23:00:00", data[1].GetProperty("startLocal").GetString());
     }
 }

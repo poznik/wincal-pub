@@ -65,6 +65,7 @@ internal static class UiMapper
                 subject = e.Subject,
                 startLocal = e.StartUtc.ToLocalTime().ToString("s"),
                 endLocal = e.EndUtc.ToLocalTime().ToString("s"),
+                response = Response(e.MyResponse),
             });
     }
 

@@ -10,6 +10,7 @@ using Microsoft.Web.WebView2.Core;
 using WinCal.Core.Diagnostics;
 using WinCal.Core.Model;
 using WinCal.Core.Settings;
+using WinCal.Core.Sharing;
 using WinCal.Core.Sources;
 using WinCal.Core.Sync;
 
@@ -24,6 +25,8 @@ public partial class MainWindow : Window
     private MaxButtonHitTest? _maxButton;
 
     private SyncService? _sync;
+    private CalendarPipe? _pipe;
+    private string? _myAddress;
 
     /// <summary>Нужен отдельно от списка источников: отвечать на приглашения
     /// умеет только Exchange.</summary>
@@ -87,6 +90,7 @@ public partial class MainWindow : Window
         // остался бы нарисованным по старой зоне до перезапуска.
         Microsoft.Win32.SystemEvents.TimeChanged += OnSystemTimeChanged;
         Closed += (_, _) => Microsoft.Win32.SystemEvents.TimeChanged -= OnSystemTimeChanged;
+        Closed += (_, _) => _pipe?.Dispose();
         Loaded += async (_, _) =>
         {
             Log.MinLevel = AccountSettings.LogLevel();
@@ -95,6 +99,8 @@ public partial class MainWindow : Window
             StartDayClock();
             await InitWebViewAsync();
             StartSync();
+            _pipe = new CalendarPipe(Shared);
+            _pipe.Start();
         };
     }
 
@@ -288,6 +294,7 @@ public partial class MainWindow : Window
         {
             var accounts = AccountSettings.Load();
             var (exchange, icloud) = (accounts.Exchange, accounts.ICloud);
+            _myAddress = exchange?.Email;
             var sources = new List<ICalendarSource>();
 
             if (exchange is not null) sources.Add(_exchange = new ExchangeSource(exchange));
@@ -326,6 +333,15 @@ public partial class MainWindow : Window
             Log.Error("Не удалось запустить синхронизацию", e);
         }
     }
+
+    /// <summary>
+    /// Что видят другие программы через канал. Пока не ответили все источники,
+    /// ничего: по половине календаря сосед решил бы, что встречи нет.
+    /// </summary>
+    private CalendarView? Shared() =>
+        _sync is { HasLoadedWindow: true, Latest: { } snapshot } sync
+            ? new CalendarView(snapshot, sync.Sources, _myAddress is { Length: > 0 } me ? [me] : [])
+            : null;
 
     private void SendState()
     {
