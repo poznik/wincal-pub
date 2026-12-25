@@ -13,6 +13,7 @@ let events = [];
 let syncSources = [];
 let settings = {
   zoom: 1, inspectorPinned: true, sidebarCollapsed: false, secondMonitor: false, hidden: [], minimizeTo: 'tray',
+  updateAuto: true, updateEvery: 'day',
   hideMonitorNight: false, expandMonitorHours: false, monitorDayStart: 7, monitorDayEnd: 22,
   orderByCalendar: false, calendarOrder: [],
   filterMonitorCalendars: false, monitorCalendarIds: [],
@@ -86,6 +87,7 @@ bridge?.addEventListener('message', e => {
       document.body.classList.toggle('no-mica', !payload?.mica);
       break;
     case 'settings': applySettings(payload); break;
+    case 'updateStatus': showUpdate(payload); break;
     case 'state':    applyState(payload); break;
     case 'localReminderResult': planner.reminderResult(payload); break;
     case 'previewFailed': toast('Не удалось показать пример уведомления'); break;
@@ -113,6 +115,10 @@ bridge?.addEventListener('message', e => {
     }
 
     case 'accounts': openAccounts(payload); break;
+    case 'showUpdates':
+      if (!accountsOverlay.classList.contains('open')) openAccounts(payload);
+      showSettingsSection('updates');
+      break;
 
     case 'accountsResult':
       accountsBusy(false);
@@ -192,9 +198,17 @@ function applySettings(s) {
  * состоянием: в свёрнутом виде колонка сайдбара нулевой ширины и всё, что
  * внутри неё, недоступно — включая саму кнопку, которой разворачивают.
  */
+const compact = matchMedia('(max-width: 1099px)');
+compact.addEventListener('change', () => {
+  monitor.toggleCalendars(false);
+  applySidebar(monitor.active || settings.sidebarCollapsed);
+  relayout();
+});
+
 function applySidebar(collapsed) {
+  collapsed ||= compact.matches;
   win.classList.toggle('collapsed', !!collapsed);
-  document.querySelector('.sidebar').inert = collapsed && !monitor.active;
+  document.querySelector('.sidebar').inert = collapsed && !monitor.active && !compact.matches;
   $('toggle-sidebar').setAttribute('aria-expanded', String(!collapsed || win.classList.contains('show-calendars')));
   const titlebar = document.querySelector('.titlebar');
   const host = collapsed ? document.querySelector('.toolbar-left') : document.querySelector('.sidebar');
@@ -675,20 +689,8 @@ function fitEventTitles(cards) {
 
 document.fonts.addEventListener('loadingdone', () => fitEventTitles(layer.querySelectorAll('.ev')));
 
-// Только яркая красная линия «сейчас» огибает подпись. Серые часовые
-// линии идут за текстом по всей ширине карточки.
 const eventSizes = new ResizeObserver(entries => {
-  // Подбор меняет размер подписи. Повторяем его только при изменении самой карточки.
-  fitEventTitles(entries.map(e => e.target).filter(el => el.classList.contains('ev')));
-  const cards = new Set(entries.map(({ target }) => target.closest('.ev')));
-  for (const card of cards) {
-    const content = card.querySelector('.ev-content');
-    const top = Math.max(0, content.offsetTop - 1);
-    const bottom = Math.min(card.clientHeight, content.offsetTop + content.offsetHeight + 1);
-    const right = Math.min(card.clientWidth, content.offsetLeft + content.offsetWidth + 5);
-    card.querySelector('.ev-now-mask').style.clipPath =
-      `polygon(0 0, 100% 0, 100% 100%, 0 100%, 0 ${bottom}px, ${right}px ${bottom}px, ${right}px ${top}px, 0 ${top}px)`;
-  }
+  fitEventTitles(entries.map(e => e.target));
 });
 
 function renderEvents() {
@@ -719,7 +721,7 @@ function renderEvents() {
            data-end="${e.toMin}" style="--c:${esc(color)}; --bg:${tint(color)}; --from:${e.fromMin}">
         <div class="ev-guides" aria-hidden="true">
           ${eventHours(e)}
-          <div class="ev-now-mask"><span class="ev-now"></span></div>
+          <span class="ev-now"></span>
         </div>
         ${e.recurring ? `<span class="ev-repeat">${ICON_REP}</span>` : ''}
         <div class="ev-content">
@@ -730,9 +732,7 @@ function renderEvents() {
           </div>
         </div>
       </div>`);
-    const card = layer.lastElementChild;
-    eventSizes.observe(card, { box: 'border-box' });
-    eventSizes.observe(card.querySelector('.ev-content'));
+    eventSizes.observe(layer.lastElementChild, { box: 'border-box' });
   }
 
   renderAllDay(visible.filter(e => e.allDay));
@@ -1609,7 +1609,7 @@ $('win-max')  .addEventListener('click', () => send('toggleMaximizeWindow'));
 $('win-close').addEventListener('click', () => send('closeWindow'));
 
 $('toggle-sidebar').addEventListener('click', () => {
-  if (monitor.active) { monitor.toggleCalendars(); return; }
+  if (monitor.active || compact.matches) { monitor.toggleCalendars(); return; }
   settings.sidebarCollapsed = !settings.sidebarCollapsed;
   applySidebar(settings.sidebarCollapsed);
   saveSettings();
@@ -2324,6 +2324,59 @@ function applyDeletingMarks() {
 // Пароли из приложения не приходят: в полях стоит подсказка «без изменений»,
 // и пустое поле означает «оставить прежний».
 const accountsOverlay = $('accounts-overlay');
+let openUpdates = false;
+let accountsEdited = false;
+accountsOverlay.querySelector('[data-section="accounts"].settings-content').addEventListener('input', () => {
+  accountsEdited = true;
+});
+
+function showUpdate(info) {
+  if (!info) return;
+  const { running, state, version, checked, percent } = info;
+  const downloading = state === 'downloading';
+  const available = ['offer', 'ready', 'failed'].includes(state);
+  const disabled = state === 'disabled';
+  $('update-running').textContent = 'WinCal ' + running;
+  $('update-status').textContent = ({
+    disabled: 'Автообновление доступно только после установки WinCal.',
+    idle: 'Проверка обновлений ещё не выполнялась.',
+    checking: 'Проверяем новые версии…',
+    current: 'Установлена последняя версия. Проверено ' + checked + '.',
+    offline: 'Не удалось проверить обновления. Повторите попытку позже.',
+    offer: 'Доступна версия ' + version + '.',
+    downloading: 'Скачиваем версию ' + version + ' · ' + percent + '%',
+    ready: 'Версия ' + version + ' скачана и проверена.',
+    installing: 'Устанавливаем версию ' + version + '. Календарь откроется снова.',
+    failed: 'Не удалось обновить WinCal. Проверьте подключение и свободное место.',
+  })[state];
+  $('update-open').hidden = !(available || downloading);
+  $('update-open').title = $('update-status').textContent;
+  $('update-progress').hidden = !downloading;
+  $('update-progress').value = percent || 0;
+  $('update-check').disabled = disabled || downloading || state === 'checking' || state === 'installing';
+  $('update-install').hidden = !available;
+  $('update-install').textContent = state === 'ready' ? 'Обновить' : 'Скачать и обновить';
+  $('update-auto').disabled = $('update-every').disabled = disabled;
+}
+
+$('update-open').addEventListener('click', () => { openUpdates = true; send('openAccounts'); });
+$('update-check').addEventListener('click', () => send('checkUpdate'));
+$('update-install').addEventListener('click', () => {
+  if (accountsEdited || editing || moveDrag || responding.size || remindersSaving ||
+      document.querySelector('.overlay.open:not(#accounts-overlay)')) {
+    $('update-status').textContent = 'Сначала завершите редактирование или закройте несохранённые изменения.';
+    return;
+  }
+  send('installUpdate');
+});
+$('update-auto').addEventListener('change', () => {
+  settings.updateAuto = $('update-auto').checked;
+  saveSettings();
+});
+$('update-every').addEventListener('change', () => {
+  settings.updateEvery = $('update-every').value;
+  saveSettings();
+});
 
 /** Список календарей для выбора по умолчанию — только те, куда можно писать. */
 function fillDefaultCalendar() {
@@ -2484,7 +2537,10 @@ accountsOverlay.querySelectorAll('.settings-nav button').forEach(b =>
   b.addEventListener('click', () => showSettingsSection(b.dataset.section)));
 
 function openAccounts(accounts) {
-  showSettingsSection('accounts');
+  showSettingsSection(openUpdates ? 'updates' : 'accounts');
+  accountsEdited = openUpdates = false;
+  $('update-auto').checked = settings.updateAuto;
+  $('update-every').value = settings.updateEvery;
   showNotificationSettings();
   $('minimize-to').value = settings.minimizeTo === 'taskbar' ? 'taskbar' : 'tray';
   fillDefaultCalendar();

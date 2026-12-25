@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows;
 
 using WinCal.Core.Diagnostics;
+using WinCal.Updates;
 
 using Forms = System.Windows.Forms;
 
@@ -16,6 +17,7 @@ internal sealed class TrayIcon : IDisposable
 {
     private readonly Forms.NotifyIcon _icon;
     private readonly MainWindow _window;
+    private readonly Forms.ToolStripMenuItem _update = new() { Visible = false };
 
     public TrayIcon(MainWindow window)
     {
@@ -24,6 +26,8 @@ internal sealed class TrayIcon : IDisposable
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Открыть", null, (_, _) => Restore());
         menu.Items.Add("Календари…", null, (_, _) => _window.ShowAccounts());
+        _update.Click += (_, _) => _window.ShowUpdates();
+        menu.Items.Add(_update);
 
         var autoStart = new Forms.ToolStripMenuItem("Запускать с Windows")
         {
@@ -96,7 +100,14 @@ internal sealed class TrayIcon : IDisposable
 
     private void Restore() => _window.RestoreFromTray();
 
-    private void Exit()
+    public void ShowUpdate(UpdateStatus status)
+    {
+        _update.Visible = status.State is "offer" or "ready" or "failed" or "downloading";
+        _update.Text = status.State == "downloading" ? $"Загрузка обновления · {status.Percent}%"
+            : $"Обновить до {status.Version}…";
+    }
+
+    public void Exit()
     {
         _exiting = true;
         // Именно Dispose, а не только Visible=false: иначе значок остаётся

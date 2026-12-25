@@ -1,6 +1,6 @@
 param(
     [string]$IsccPath = "",
-    [string]$Version = "1.5.0"
+    [string]$Version = "1.5.2"
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version must be major.minor.patch.' }

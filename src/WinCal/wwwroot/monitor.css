@@ -25,7 +25,7 @@ body:not(.monitor-view) .monitor-only,
 }
 #monitor-find:disabled { color: var(--text-2); }
 .monitor-view .sidebar { display: none; }
-.monitor-view .window.show-calendars .sidebar {
+.window.show-calendars .sidebar {
   display: flex; position: absolute; inset: 46px auto auto 12px;
   width: 300px; max-height: calc(100% - 60px); padding: 8px 0 12px;
   border: 1px solid var(--panel-line); border-radius: 12px; z-index: 35;
@@ -113,7 +113,7 @@ body:not(.monitor-view) .monitor-only,
 .monitor-view .daytime .crosses-hours { overflow: clip; }
 .monitor-view .daytime .crosses-hours .ev-content { position: sticky; inset-block: 4px; }
 .monitor-view .daytime .crosses-hours .ev-sub { display: none; }
-/* Линия «сейчас» продолжается на карточках и обходит подписи, как в «Дне». */
+/* На втором мониторе линия «сейчас» толще и на сетке, и внутри карточек. */
 .monitor-view .nowline { z-index: 0; border-width: 2px; }
 .monitor-view .ev-now { border-width: 2px; }
 .monitor-view .nowline b { font-size: 16px; padding: 5px 7px; background: #d93837; }

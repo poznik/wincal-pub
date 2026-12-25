@@ -13,7 +13,7 @@
     <ApplicationIcon>..\..\assets\app.ico</ApplicationIcon>
     <RootNamespace>WinCal</RootNamespace>
     <AssemblyName>WinCal</AssemblyName>
-    <Version>1.5.0</Version>
+    <Version>1.5.2</Version>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- Требование LibraryImport: генератор маршалинга пишет unsafe-код -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

@@ -282,11 +282,11 @@ const monitor = (() => {
     new ResizeObserver(() => { if (active) fitTitle(); }).observe($('monitor-strip'));
     document.fonts.addEventListener('loadingdone', fitTitle);
     document.addEventListener('pointerdown', e => {
-      if (active && win.classList.contains('show-calendars') && !e.target.closest('.sidebar, #toggle-sidebar'))
+      if (win.classList.contains('show-calendars') && !e.target.closest('.sidebar, #toggle-sidebar'))
         toggleCalendars(false);
     });
     document.addEventListener('keydown', e => {
-      if (!active || e.key !== 'Escape' || editing || moveDrag ||
+      if ((!active && !win.classList.contains('show-calendars')) || e.key !== 'Escape' || editing || moveDrag ||
           document.querySelector('.overlay.open, .context-menu.open, .rem-pick.open')) return;
       if (win.classList.contains('show-calendars')) {
         toggleCalendars(false);

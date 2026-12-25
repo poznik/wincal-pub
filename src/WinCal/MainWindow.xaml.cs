@@ -13,6 +13,7 @@ using WinCal.Core.Settings;
 using WinCal.Core.Sharing;
 using WinCal.Core.Sources;
 using WinCal.Core.Sync;
+using WinCal.Updates;
 
 namespace WinCal;
 
@@ -22,6 +23,7 @@ public partial class MainWindow : Window
     private UiSettings _settings = SettingsStore.Load();
     private bool _micaEnabled;
     private TrayIcon? _tray;
+    private UpdateService? _updates;
     private MaxButtonHitTest? _maxButton;
 
     private SyncService? _sync;
@@ -91,11 +93,17 @@ public partial class MainWindow : Window
         Microsoft.Win32.SystemEvents.TimeChanged += OnSystemTimeChanged;
         Closed += (_, _) => Microsoft.Win32.SystemEvents.TimeChanged -= OnSystemTimeChanged;
         Closed += (_, _) => _pipe?.Dispose();
+        Closed += (_, _) => _updates?.Dispose();
         Loaded += async (_, _) =>
         {
             Log.MinLevel = AccountSettings.LogLevel();
             Log.Info($"Запуск WinCal, уровень журнала {Log.MinLevel}");
             _tray ??= new TrayIcon(this);
+            _updates = new UpdateService(() => _settings, status =>
+            {
+                _tray.ShowUpdate(status);
+                Post("updateStatus", status);
+            }, _tray.Exit);
             StartDayClock();
             await InitWebViewAsync();
             StartSync();
@@ -181,6 +189,20 @@ public partial class MainWindow : Window
         {
             case "ready":
                 SendState();
+                Post("updateStatus", _updates?.Status);
+                UpdateInstaller.SignalReady(Environment.GetCommandLineArgs()[1..]);
+                break;
+
+            case "checkUpdate":
+                if (_updates != null) _ = _updates.RunAsync(manual: true);
+                break;
+
+            case "installUpdate":
+                if (_updates?.Status is { State: "ready" or "offer" or "failed", Version: { } version } &&
+                    System.Windows.MessageBox.Show(this, $"Установить WinCal {version}? Календарь закроется и откроется снова.",
+                        "Обновление WinCal", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No)
+                        == MessageBoxResult.Yes)
+                    _ = InstallUpdateAsync();
                 break;
 
             case "saveSettings":
@@ -286,6 +308,14 @@ public partial class MainWindow : Window
                     OpenExternally(message.Payload.GetString()!);
                 break;
         }
+    }
+
+    private async Task InstallUpdateAsync()
+    {
+        // Пока загружается подтверждённая версия, не даём начать новую правку встречи.
+        Web.IsEnabled = false;
+        try { await _updates!.RunAsync(manual: true, install: true); }
+        finally { Web.IsEnabled = true; }
     }
 
     private void StartSync()
@@ -414,6 +444,12 @@ public partial class MainWindow : Window
         Show();
         Activate();
         Post("accounts", AccountsDialog.ToUi(AccountSettings.Load()));
+    }
+
+    public void ShowUpdates()
+    {
+        RestoreFromTray();
+        Post("showUpdates", AccountsDialog.ToUi(AccountSettings.Load()));
     }
 
     private async Task TestAccountsAsync(JsonElement payload)

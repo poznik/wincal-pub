@@ -43,6 +43,9 @@ public sealed record UiSettings
     /// </summary>
     public string MinimizeTo { get; init; } = "tray";
 
+    public bool UpdateAuto { get; init; } = true;
+    public string UpdateEvery { get; init; } = "day";
+
     // По умолчанию показываем свои карточки, включая при обновлении с 1.2.0.
     public string NotificationMode { get; init; } = "wincal";
     public string NotificationCorner { get; init; } = "bottom-left";

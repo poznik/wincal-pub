@@ -65,6 +65,56 @@ class DayTests(unittest.TestCase):
         self.el("#new-event").click()
         self.el("#new-subject").fill("Черновик")
 
+    def test_compact_first_launch_keeps_calendar_and_settings_accessible(self):
+        self.page.set_viewport_size(dict(width=983, height=510))
+        self.receive("settings", dict(sidebarCollapsed=False))
+        expect(self.el(".sidebar")).to_be_hidden()
+        self.el("#toggle-sidebar").click()
+        expect(self.el(".sidebar")).to_be_visible()
+        self.page.keyboard.press("Escape")
+        expect(self.el(".sidebar")).to_be_hidden()
+        self.el("#open-settings").click()
+        self.receive("accounts", {})
+        self.el("#acc-save").scroll_into_view_if_needed()
+        expect(self.el("#acc-save")).to_be_in_viewport()
+        self.el("#acc-cancel").click()
+        self.page.set_viewport_size(dict(width=1440, height=1250))
+        expect(self.el(".sidebar")).to_be_visible()
+        self.assertFalse(self.sent("saveSettings"))
+
+    def test_updates_are_downloaded_without_starting_installation(self):
+        def status(state, **details):
+            self.receive("updateStatus", dict(state=state, running="1.5.2", **details))
+
+        status("idle")
+        expect(self.el("#update-open")).to_be_hidden()
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=updates]").press("Enter")
+        expect(self.el("#update-auto")).to_be_checked()
+        expect(self.el("#update-every")).to_have_value("day")
+        self.el("#update-auto").uncheck()
+        self.el("#update-every").select_option("week")
+        saved = self.sent("saveSettings")[-1]
+        self.assertFalse(saved["updateAuto"])
+        self.assertEqual("week", saved["updateEvery"])
+        self.el("#update-check").click()
+        self.assertEqual([None], self.sent("checkUpdate"))
+        status("downloading", version="1.6.0", percent=63)
+        expect(self.el("#update-progress")).to_have_js_property("value", 63)
+        expect(self.el("#update-install")).to_be_hidden()
+        self.el("#acc-cancel").click()
+        status("ready", version="1.6.0")
+        self.el("#update-open").click()
+        self.receive("accounts", {})
+        expect(self.el("#update-status")).to_contain_text("1.6.0")
+        self.assertFalse(self.sent("installUpdate"))
+        self.el("#update-install").click()
+        self.assertEqual([None], self.sent("installUpdate"))
+        status("offline")
+        expect(self.el("#update-check")).to_be_enabled()
+        status("disabled")
+        expect(self.el("#update-check")).to_be_disabled()
+
     def test_calendar_order_changes_columns_and_survives_reload(self):
         home = dict(MEETING, id="b", calendarId=HOME["id"], startLocal="2026-12-21T10:30")
         snapshot = dict(calendars=[CALENDAR, HOME], events=[MEETING, home])
@@ -270,7 +320,7 @@ class DayTests(unittest.TestCase):
         self.page.set_viewport_size(dict(width=1430, height=1253))
 
         def visible_at(line, x, behind=None):
-            # Chromium учитывает и вырезы clip-path, и порядок слоёв под указателем.
+            # Chromium учитывает видимую область и порядок слоёв под указателем.
             return line.evaluate("""(line, [x, behind]) => {
                 line.style.pointerEvents = 'auto';
                 const y = line.getBoundingClientRect().y + 0.5;
@@ -299,11 +349,15 @@ class DayTests(unittest.TestCase):
             self.assertLess(lines.first.bounding_box()["y"], title["y"] + title["height"])
             self.assertTrue(visible_at(lines.first, title["x"] + 5, ".ev-title"))
             self.assertTrue(visible_at(lines.last, title["x"] + 5))
-            # Красная линия видна на карточке в обоих видах и обходит подпись.
+            # Под подписью и на свободной части выбранной карточки линия полупрозрачна.
+            self.el("#events .ev").click()
+            title = self.el("#events .selected .ev-title").bounding_box()
             now = self.el("#events .ev-now")
             self.assertAlmostEqual(self.el("#nowline").bounding_box()["y"], now.bounding_box()["y"], delta=0.5)
-            self.assertFalse(visible_at(now, title["x"] + 5))
+            self.assertTrue(visible_at(now, title["x"] + 5, ".ev-content"))
             self.assertTrue(visible_at(now, title["x"] + title["width"] + 60))
+            self.assertTrue(0 < now.evaluate("e => Number(getComputedStyle(e).opacity)") < 1)
+            expect(self.el("#nowline")).to_have_css("opacity", "1")
 
     def test_drag_time_replaces_original_until_cancel(self):
         self.state(dict(MEETING, canEdit=True))

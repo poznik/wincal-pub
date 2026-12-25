@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Windows;
+using WinCal.Updates;
 
 namespace WinCal;
 
@@ -22,6 +23,13 @@ public partial class App : System.Windows.Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        if (e.Args is ["--apply-update", ..])
+        {
+            UpdateInstaller.Apply(e.Args);
+            Shutdown();
+            return;
+        }
+
         _instanceMutex = new Mutex(initiallyOwned: true, MutexName, out var createdNew);
         if (!createdNew)
         {
@@ -34,6 +42,7 @@ public partial class App : System.Windows.Application
 
         var window = new MainWindow();
         MainWindow = window;
+        WindowPlacement.Attach(window);
         window.Show();
 
         _activateEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ActivateEventName);
