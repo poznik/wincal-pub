@@ -51,7 +51,7 @@ public static class Log
     public static void Warn(string message) => Write(LogLevel.Warning, "WARN ", message);
 
     public static void Error(string message, Exception? e = null) =>
-        Write(LogLevel.Error, "ERROR", e is null ? message : $"{message}: {e.GetType().Name}: {e.Message}");
+        Write(LogLevel.Error, "ERROR", e is null ? message : $"{message}: {e.GetType().Name}");
 
     private static void Write(LogLevel level, string label, string message)
     {

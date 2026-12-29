@@ -79,11 +79,12 @@
                                     <TextBlock Text="{Binding Content.Subject}" FontWeight="SemiBold" FontSize="17"
                                                TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="48"
                                                ToolTip="{Binding Content.Subject}"/>
-                                    <TextBlock Text="{Binding Content.When}" Margin="0,3,0,0"
+                                    <TextBlock Text="{Binding Content.TimeAndDomain}" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"
                                                Foreground="{DynamicResource Secondary}"/>
                                 </StackPanel>
                             </Button>
-                            <Button Click="OnClick" Tag="join" Content="Подключиться" Margin="0,12,0,0"
+                            <Button Click="OnClick" Tag="join" Content="{Binding Content.JoinLabel}"
+                                    ToolTip="{Binding Content.Domain}" Margin="0,12,0,0"
                                     FontWeight="SemiBold" Background="#0966CE" Foreground="White"
                                     Visibility="{Binding Content.CanJoin, Converter={StaticResource VisibleIf}}"/>
                             <Grid>

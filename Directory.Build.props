@@ -2,5 +2,6 @@
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
     <!-- Не раскрываем путь к каталогу сборки в отладочных записях PE. -->
     <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
+    <PathMap Condition="'$(ArtifactsPath)' != ''">$(PathMap),$(ArtifactsPath)=/_/artifacts</PathMap>
   </PropertyGroup>
 </Project>

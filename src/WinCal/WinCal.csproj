@@ -13,7 +13,7 @@
     <ApplicationIcon>..\..\assets\app.ico</ApplicationIcon>
     <RootNamespace>WinCal</RootNamespace>
     <AssemblyName>WinCal</AssemblyName>
-    <Version>1.5.2</Version>
+    <Version>1.9.1</Version>
     <InvariantGlobalization>false</InvariantGlobalization>
     <!-- Требование LibraryImport: генератор маршалинга пишет unsafe-код -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
@@ -42,6 +42,7 @@
     </None>
     <None Include="..\..\assets\app.ico" Link="app.ico">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <ExcludeFromSingleFile>true</ExcludeFromSingleFile>
     </None>
     <None Include="..\..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest" />
     <None Include="..\..\THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToOutputDirectory="PreserveNewest" />

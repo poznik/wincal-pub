@@ -1,0 +1,66 @@
+/* Расширенный поиск в правой панели дня и второго монитора. */
+.ts-head { display: flex; align-items: center; justify-content: space-between; gap: 5px; }
+.ts-head button {
+  display: inline-flex; gap: 5px; align-items: center; font-size: 12.5px;
+  padding: 5px 7px; color: var(--action); white-space: nowrap;
+}
+#time-search { font-size: 13px; font-variant-numeric: tabular-nums; container-type: inline-size; }
+#time-search [hidden] { display: none; }
+#time-search :is(h3, p) { margin: 0; }
+#time-search h3 { font-weight: 600; font-size: 13px; }
+#time-search button, #time-search input, #time-search select { font: inherit; }
+#time-search button:focus-visible, #time-search summary:focus-visible,
+#time-search input:focus-visible, #time-search select:focus-visible {
+  outline: 2px solid var(--action); outline-offset: 1px;
+}
+.ts-params { display: grid; grid-template-columns: minmax(0, 1fr); gap: 9px; }
+.ts-params h3 { padding-top: 2px; }
+.ts-switch { display: flex; padding: 3px; border-radius: 9px; gap: 2px; background: var(--panel); }
+.ts-switch button {
+  flex: auto; min-width: 0; min-height: 28px;
+  border: none; padding-inline: 5px; border-radius: 6px; color: var(--text); background: none;
+}
+.ts-switch button:hover { background: var(--hover); }
+.ts-switch button[aria-pressed=true] {
+  background: var(--card); color: var(--action); box-shadow: 0 1px 3px var(--panel-line);
+}
+.ts-params input:not([type=checkbox]), .ts-params select {
+  min-width: 0; min-height: 31px; border: 1px solid var(--panel-line);
+  border-radius: 7px; padding: 4px 6px; color: var(--text); background: var(--card);
+}
+body.dark .ts-params { color-scheme: dark; }
+.ts-params select { max-width: 61%; }
+.ts-params input[type=checkbox] { width: 15px; height: 15px; flex: none; accent-color: var(--action); }
+.ts-params input:invalid { border-color: var(--notice-fg); }
+.ts-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.ts-pair label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 5px; color: var(--subtle); }
+.ts-check { display: flex; align-items: center; gap: 6px; }
+.ts-check :is(select, input[type=number]), .ts-params summary span { margin-left: auto; }
+#ts-duration { width: 80px; }
+.ts-params details { padding-top: 8px; border-top: 1px solid var(--panel-line); }
+.ts-params summary { cursor: default; font-weight: 500; padding-block: 4px; }
+.ts-params summary::marker { color: var(--subtle); }
+.ts-params summary:hover { color: var(--action); }
+.ts-params summary span { float: right; font-size: 12px; font-weight: 400; color: var(--subtle); }
+#ts-limits { display: block; margin-top: 4px; padding-left: 13px; font-weight: 400; line-height: 1.4; }
+.ts-params details[open] #ts-limits { display: none; }
+.ts-params details > :not(summary) { margin-top: 10px; }
+.ts-group { font-weight: 600; }
+.ts-cal { min-height: 26px; padding-left: 12px; overflow-wrap: anywhere; }
+.ts-cal + .ts-group { margin-top: 9px; }
+#time-search #ts-scope p { margin-top: 7px; font-size: 12px; color: var(--subtle); line-height: 1.4; }
+#ts-results { gap: 6px; grid-template-columns: minmax(0, 1fr); }
+#ts-results .ts-slot {
+  padding: 9px; display: grid; gap: 8px; align-items: center; grid-template-columns: 1fr auto auto;
+  background: var(--panel); color: var(--text); text-align: left;
+}
+#ts-results .ts-slot:hover { background: var(--hover); }
+.ts-slot strong { font-weight: 600; color: var(--action); white-space: nowrap; }
+.ts-slot [aria-hidden=true] { color: var(--action); font-size: 17px; line-height: 1; }
+#ts-results p { padding-top: 4px; }
+@container (max-width: 315px) {
+  #time-search .ts-switch button { font-size: 12px; padding-inline: 2px; }
+  .ts-pair { gap: 4px; }
+  .ts-pair input { padding-inline: 3px; }
+  #time-search .ts-head button, #time-search .ts-slot, #time-search select { font-size: 12px; }
+}

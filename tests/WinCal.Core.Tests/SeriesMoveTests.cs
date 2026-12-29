@@ -35,6 +35,7 @@ public class SeriesMoveTests
     [InlineData("FREQ=DAILY;INTERVAL=3")]
     [InlineData("FREQ=WEEKLY;BYDAY=MO,WE,FR")]
     [InlineData("FREQ=WEEKLY;INTERVAL=2;BYDAY=WE;COUNT=5")]
+    [InlineData("FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=WE,SU;COUNT=5")]
     [InlineData("FREQ=MONTHLY;BYMONTHDAY=22")]
     [InlineData("FREQ=MONTHLY;INTERVAL=2;BYDAY=4WE")]
     [InlineData("FREQ=MONTHLY;BYDAY=-1FR")]
@@ -83,6 +84,12 @@ public class SeriesMoveTests
 
     [Theory]
     [InlineData("FREQ=HOURLY")]
+    [InlineData("FREQ=WEEKLY;BYDAY=MO,TU;BYSETPOS=1;COUNT=4")]
+    [InlineData("FREQ=MONTHLY;BYDAY=2TU;BYSETPOS=2")]
+    [InlineData("FREQ=WEEKLY;WKST=XX")]
+    [InlineData("FREQ=MONTHLY;COUNT=2;UNTIL=20260726")]
+    [InlineData("FREQ=DAILY;UNTIL=20260726invalid")]
+    [InlineData("FREQ=DAILY;COUNT=2;COUNT=3")]
     [InlineData("FREQ=MONTHLY;BYMONTHDAY=31")]
     [InlineData("FREQ=MONTHLY;BYMONTHDAY=-1")]
     [InlineData("FREQ=MONTHLY;BYDAY=MO,TU")]
@@ -128,7 +135,7 @@ public class SeriesMoveTests
         Assert.Equal(original.EndUtc, read.EndUtc);
         Assert.Equal(original.Location, read.Location);
         Assert.Equal(original.Body, read.Body);
-        Assert.Equal(rule.ToRRule(), read.Rule.ToRRule());
+        Assert.Equal(rule.ToRRule(), read.Rule!.ToRRule());
         Assert.Equal(original.DeletedUtc, read.DeletedUtc);
     }
 

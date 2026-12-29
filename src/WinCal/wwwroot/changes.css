@@ -1,0 +1,78 @@
+#open-changes {
+  display: inline-flex; gap: 6px; align-items: center; padding: 5px 8px; border: 0;
+  background: none; border-radius: 8px; color: var(--text); font: inherit; font-weight: 500;
+  cursor: default; height: 32px; white-space: nowrap;
+}
+#open-changes[hidden] { display: none; }
+#open-changes:disabled { opacity: .46; }
+#open-changes:enabled:hover, #open-changes[aria-pressed=true] { color: var(--action); background: var(--hover); }
+#changes-count {
+  min-width: 18px; padding: 0 5px; background: var(--primary-bg); color: white; font-size: 11px;
+  line-height: 18px; border-radius: 10px; text-align: center; font-variant-numeric: tabular-nums;
+}
+#changes-count:empty { display: none; }
+@media (max-width: 1210px) {
+  #open-changes .changes-label { display: none; }
+  #open-changes { padding-inline: 5px; }
+  .monitor-view .toolbar-left #toggle-sidebar span { display: none; }
+}
+@media (max-width: 1380px) {
+  .window.collapsed #open-changes .changes-label, .monitor-view #open-changes .changes-label { display: none; }
+  .window.collapsed .toolbar-left, .monitor-view .toolbar-left { gap: 5px; }
+}
+@media (max-width: 980px) {
+  #open-changes { position: relative; }
+  #changes-count { position: absolute; left: 17px; top: -1px; min-width: 15px; padding: 0 3px; font-size: 10px; line-height: 15px; }
+}
+#changes-list { overflow-wrap: anywhere; font-size: 13px; font-variant-numeric: tabular-nums; }
+#changes-list h3 { font-size: 13px; margin: 15px 4px 8px; font-weight: 600; }
+#changes-list button {
+  font: inherit; color: var(--action); background: none; border: none; padding: 4px 7px;
+  border-radius: 6px; cursor: default;
+}
+#changes-list button:enabled:hover { background: var(--hover); }
+#changes-list button:focus-visible, #open-changes:focus-visible {
+  outline: 2px solid var(--action); outline-offset: 1px;
+}
+#changes-list button:disabled { opacity: .6; }
+#changes-list .change-periods { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 3px; }
+#changes-list .change-periods button {
+  padding: 6px 3px; grid-column: span 2; background: var(--panel); color: var(--text); font-size: 12.5px;
+}
+#changes-list .change-periods button:nth-child(4) { grid-column: span 4; }
+@media (max-height: 800px) {
+  .monitor-view .inspector:has(#changes-list, .invitations) > .mini { display: none; }
+}
+#changes-list button[aria-pressed=true], #changes-list button[aria-pressed=true]:hover {
+  background: var(--primary-bg); color: white;
+}
+.change-summary { display: flex; justify-content: space-between; align-items: center; gap: 4px;
+  margin-top: 9px; color: var(--subtle); font-size: 12px; }
+#changes-list #changes-seen, #changes-list .change-more {
+  display: block; margin-top: 7px; padding-block: 6px; width: 100%; font-weight: 500;
+}
+#changes-list #changes-seen { background: color-mix(in srgb, var(--action) 8%, transparent); }
+#changes-list #changes-seen:enabled:hover { background: color-mix(in srgb, var(--action) 15%, transparent); }
+.change-head { display: flex; align-items: center; gap: 6px; color: var(--action); font-size: 12px; font-weight: 600; }
+.change-head svg { flex: none; }
+.change-head time { margin-left: auto; font-size: 11.5px; color: var(--subtle); font-weight: 400; }
+.change-head i { width: 7px; height: 7px; border-radius: 50%; background: var(--primary-bg); flex: none; }
+.change-card.conflict .change-head { color: var(--notice-fg); }
+.change-card.cancelled .change-head { color: color-mix(in srgb, var(--now) 80%, var(--text)); }
+.change-card.added .change-head { color: #127348; }
+.dark .change-card.added .change-head { color: #72d59d; }
+.change-card.missing .change-head { color: var(--subtle); }
+#changes-list .change-item {
+  display: block; position: relative; text-align: left; width: calc(100% + 12px); margin: 4px -6px 0;
+  padding: 6px 19px 6px 6px; color: var(--text); line-height: 1.45; overflow-wrap: anywhere;
+}
+.change-item strong { display: block; font-size: 14px; font-weight: 600; }
+.change-item span, .change-extra, .change-card footer { color: var(--subtle); font-size: 12px; line-height: 1.5; }
+.change-item s { text-decoration-color: var(--text-3); }
+.change-item i { position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+  color: var(--action); font-style: normal; font-size: 18px; }
+.change-item + .change-item { border-top: 1px solid var(--line); }
+.change-card footer { margin-top: 3px; }
+.change-extra { margin: 0 0 4px; color: var(--text); }
+.change-note { margin: 10px 4px; line-height: 1.5; }
+.change-empty { color: var(--subtle); line-height: 1.5; }

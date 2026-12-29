@@ -11,6 +11,7 @@ CALENDAR = dict(id="exchange:test", group="Exchange", name="Тест", color="#2
 HOME = dict(id="icloud:home", group="iCloud", name="Дом", color="#df6123", canCreate=False)
 MEETING = dict(id="a", calendarId=CALENDAR["id"], subject="Совещание",
                startLocal="2026-12-21T10:00:00", endLocal="2026-12-21T11:00:00",
+               revision="first", canDelete=True,
                joinUrl="https://example.com/old", response="noreply", canRespond=True)
 
 
@@ -64,6 +65,30 @@ class DayTests(unittest.TestCase):
     def new_event(self):
         self.el("#new-event").click()
         self.el("#new-subject").fill("Черновик")
+
+    def invitation_details(self, event=MEETING, **fields):
+        request = self.sent("requestInvitation")[-1]
+        date = dict(startLocal=event["startLocal"], endLocal=event["endLocal"], conflictCount=0,
+                    conflictMinutes=0, fullConflict=False, workConflicts=0, personalConflicts=0, incomplete=False)
+        data = dict(**date, **request, ok=True, subject=event["subject"], organizer="Организатор",
+                    organizerEmail="host@example.org", canNotify=True, recurring=event.get("recurring", False),
+                    allDay=False, count=1, conflictedDates=0, dates=[date], alternatives=[],
+                    alternativeReason="Нет вариантов", freshUntilUtc="2026-12-21T06:05:00Z")
+        if request.get("response"):
+            data.update(previewToken="confirmed", expiresUtc="2026-12-21T06:07:00Z")
+        self.receive("invitationDetails", {**data, **fields})
+
+    def transfer_preview(self, **fields):
+        request = self.sent("previewTransfer")[-1]
+        data = dict(requestId=request["requestId"], ok=True, token="preview",
+                    expiresUtc="2026-12-21T06:07:00Z", recurring=request["wholeSeries"],
+                    subject=request.get("subject", MEETING["subject"]),
+                    startLocal=request.get("startLocal", MEETING["startLocal"]),
+                    endLocal=request.get("endLocal", MEETING["endLocal"]),
+                    dates=[], excluded=[], changed=[], warnings=[], sourceZone="UTC", targetZone="UTC",
+                    sourceReminders=[15], targetReminders=[15], requiresDisclosure=False,
+                    private=False, free=False, hasBody=False, hasLocation=False, canMove=True, canCopy=True)
+        self.receive("transferPreview", {**data, **fields})
 
     def test_compact_first_launch_keeps_calendar_and_settings_accessible(self):
         self.page.set_viewport_size(dict(width=983, height=510))
@@ -738,7 +763,7 @@ class DayTests(unittest.TestCase):
         edit, = self.sent("updateEvent")
         self.assertTrue(edit["endLocal"].startswith("2026-12-21T20:30"))
         self.state(dict(last, startLocal=edit["startLocal"], endLocal=edit["endLocal"]))
-        self.receive("updateResult", dict(ok=True, id=last["id"]))
+        self.receive("updateResult", dict(ok=True, id=last["id"], operationId=edit["operationId"]))
         self.assert_monitor_hours(9, 21.5)
 
     def test_monitor_auto_respects_night_events_and_calendar_visibility(self):
@@ -909,12 +934,19 @@ class DayTests(unittest.TestCase):
         field.press("Escape")
         self.assertEqual(1, len(self.sent("createEvent")))
         self.assertTrue(self.el("#new-save").is_disabled())
-        self.receive("createResult", dict(ok=False, message="Ошибка"))
+        first = self.sent("createEvent")[-1]["operationId"]
+        self.receive("createResult", dict(ok=False, message="Ошибка", operationId=first))
         self.assertEqual("Черновик", field.input_value())
         self.el("#new-save").click()
-        self.receive("createResult", dict(ok=True))
+        second = self.sent("createEvent")[-1]["operationId"]
+        self.assertNotEqual(first, second)
+        self.receive("createResult", dict(ok=True, operationId=first))
+        self.assertTrue(self.el("#new-save").is_disabled())
+        self.receive("createResult", dict(ok=True, operationId=second))
         self.assertEqual(2, len(self.sent("createEvent")))
         self.assertFalse(self.el("#new-overlay").is_visible())
+        expect(self.el("#ghost")).to_be_hidden()
+        expect(self.el("#toast")).to_have_text("Событие создано")
 
     def test_cancel_with_enter_and_idle_return(self):
         self.next_day()
@@ -954,13 +986,362 @@ class DayTests(unittest.TestCase):
         self.el("#edit-cancel").click()
         self.assertEqual("Обновление", self.el(".insp-title").inner_text())
 
+    def test_edit_only_subject_preserves_original_revision_text_and_seconds(self):
+        own = dict(MEETING, canRespond=False, canEdit=True, body="  Подробности\r\n  ",
+                   startLocal="2026-12-21T10:00:30", endLocal="2026-12-21T11:00:45")
+        self.state(own)
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.state(dict(own, revision="changed"))
+        self.el("#edit-subject").fill("Другая тема")
+        self.el("#edit-save").click()
+        edit, = self.sent("updateEvent")
+        self.assertEqual("first", edit["revision"])
+        self.assertEqual("Другая тема", edit["subject"])
+        self.assertFalse({"body", "startLocal", "endLocal", "attendees"}.intersection(edit))
+        self.receive("updateResult", dict(operationId="foreign", ok=True))
+        expect(self.el("#edit-save")).to_be_disabled()
+        self.receive("updateResult", dict(operationId=edit["operationId"], ok=False, message="Конфликт"))
+        expect(self.el("#edit-error")).to_have_text("Конфликт")
+        expect(self.el("#edit-subject")).to_be_editable()
+        expect(self.el("#edit-subject")).to_have_value("Другая тема")
+
+    def test_edit_and_move_with_new_time_respect_both_window_edges(self):
+        item = dict(MEETING, canEdit=True, canRespond=False, canMove=True, canCopy=True)
+        self.receive("state", dict(calendars=[CALENDAR, dict(HOME, canCreate=True)], events=[item],
+                                   loadedFrom="2026-12-21T09:00", loadedTo="2026-12-21T12:00"))
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.el("#edit-start-time").fill("08:45")
+        self.el("#edit-save").click()
+        expect(self.el("#edit-error")).to_contain_text("загруженном периоде")
+        self.el("#edit-calendar .picker-value").click()
+        self.el('#edit-calendar [data-id="icloud:home"]').click()
+        self.el("#edit-start-time").fill("11:15")
+        self.el("#edit-save").click()
+        expect(self.el("#edit-error")).to_contain_text("загруженном периоде")
+        self.assertFalse(self.sent("updateEvent"))
+        self.assertFalse(self.sent("previewTransfer"))
+        self.el("#edit-start-time").fill("11:00")
+        self.el("#edit-save").click()
+        self.transfer_preview()
+        self.el("#transfer-move").click()
+        edit, = self.sent("updateEvent")
+        self.assertEqual(HOME["id"], edit["calendarId"])
+        self.assertEqual("2026-12-21T12:00:00", edit["endLocal"])
+
+    def test_drag_outside_loaded_range_returns_to_original_position(self):
+        item = dict(MEETING, canEdit=True, canRespond=False)
+        self.receive("state", dict(calendars=[CALENDAR], events=[item],
+                                   loadedFrom="2026-12-20T08:00", loadedTo="2026-12-21T11:15"))
+        card = self.el("#events .ev")
+        box = card.bounding_box()
+        x, y = box["x"] + 25, box["y"] + 15
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x, y + box["height"] / 2)
+        self.page.mouse.up()
+        self.assertFalse(self.sent("updateEvent"))
+        self.assertAlmostEqual(box["y"], card.bounding_box()["y"], delta=1)
+        expect(self.el("#toast")).to_contain_text("загруженном периоде")
+
+    def test_editing_one_occurrence_checks_range_before_notify_question(self):
+        item = dict(MEETING, canEdit=True, canRespond=False, recurring=True,
+                    attendees=[dict(name="Тест", email="test@example.com")])
+        self.receive("state", dict(calendars=[CALENDAR], events=[item],
+                                   loadedFrom="2026-12-20T08:00", loadedTo="2026-12-21T11:15"))
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.el("#edit-start-time").fill("11:30")
+        self.el("#edit-save").click()
+        self.el("#scope-one").click()
+        expect(self.el("#edit-error")).to_contain_text("загруженном периоде")
+        expect(self.el("#edit-notify-overlay")).to_be_hidden()
+        self.assertFalse(self.sent("updateEvent"))
+
+    def test_confirmed_edit_with_failed_reread_disables_stale_actions(self):
+        item = dict(MEETING, canEdit=True, canRespond=False)
+        self.state(item)
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.el("#edit-subject").fill("Исправленная тема")
+        self.el("#edit-save").click()
+        command, = self.sent("updateEvent")
+        self.receive("updateResult", dict(ok=True, operationId=command["operationId"]))
+        self.state(item)
+        self.receive("syncStatus", dict(sources=[dict(group="Exchange", failed=True,
+                                                       fullSuccessUtc="2026-12-21T06:00:00Z")]))
+        self.el("#events .ev").click()
+        self.el("#events .ev").click(button="right")
+        expect(self.el("#event-menu")).to_be_hidden()
+        expect(self.el("#edit-open, #edit-save, .plan-join, #insp-body a")).to_have_count(0)
+        expect(self.el("#day-overview")).to_contain_text("Изменение сохранено")
+        self.state(dict(item, revision="second", subject="Исправленная тема"))
+        self.el("#events .ev").click()
+        expect(self.el("#edit-open")).to_be_visible()
+        expect(self.el(".insp-title")).to_have_text("Исправленная тема")
+
+    def test_delete_icloud_requires_scope_and_waits_for_matching_reply(self):
+        item = dict(MEETING, calendarId=HOME["id"], canRespond=False, recurring=True)
+        self.receive("state", dict(calendars=[dict(HOME, canCreate=True)], events=[item]))
+        self.el("#events .ev").click(button="right")
+        self.el("#event-delete").click()
+        expect(self.el("#delete-confirm")).to_be_disabled()
+        expect(self.el('#delete-scope input:checked')).to_have_count(0)
+        self.el('#delete-scope input[value="one"]').check()
+        self.el("#delete-confirm").click()
+        first, = self.sent("deleteEvent")
+        self.assertEqual(("a", "first", False), (first["id"], first["revision"], first["wholeSeries"]))
+        expect(self.el("#delete-cancel")).to_be_disabled()
+        self.page.mouse.click(10, 10)
+        expect(self.el("#delete-overlay")).to_be_visible()
+        self.receive("deleteResult", dict(ok=False, message="Сбой", operationId=first["operationId"]))
+        expect(self.el("#delete-error")).to_have_text("Сбой")
+        expect(self.el("#events .ev.deleting")).to_have_count(0)
+        self.el('#delete-scope input[value="series"]').check()
+        expect(self.el("#delete-confirm")).to_have_text("Удалить весь ряд")
+        self.el("#delete-confirm").click()
+        second = self.sent("deleteEvent")[-1]
+        self.assertTrue(second["wholeSeries"])
+        self.receive("deleteResult", dict(ok=True, operationId=first["operationId"]))
+        expect(self.el("#delete-overlay")).to_be_visible()
+        expect(self.el("#events .ev.deleting")).to_have_count(1)
+        self.receive("deleteResult", dict(ok=True, operationId=second["operationId"]))
+        expect(self.el("#delete-overlay")).to_be_hidden()
+        expect(self.el("#events .ev.deleting")).to_have_count(0)
+
+    def test_delete_permission_rechecked_when_calendar_changes(self):
+        self.el("#events .ev").click(button="right")
+        expect(self.el("#event-delete")).to_be_visible()
+        self.state(dict(MEETING, canDelete=False))
+        expect(self.el("#event-menu")).to_be_hidden()
+        self.el("#events .ev").click(button="right")
+        expect(self.el("#event-join")).to_be_visible()
+        expect(self.el("#event-delete")).to_be_hidden()
+        self.assertFalse(self.sent("deleteEvent"))
+
+    def test_pending_drag_blocks_other_writes_but_preserves_new_selection(self):
+        item = dict(MEETING, canRespond=False, canEdit=True)
+        other = dict(item, id="b", subject="Другая встреча", startLocal="2026-12-21T13:00",
+                     endLocal="2026-12-21T14:00")
+        self.state(item, other)
+        box = self.el("#events .ev").first.bounding_box()
+        x, y = box["x"] + 25, box["y"] + 15
+        self.page.mouse.move(x, y)
+        self.page.mouse.down()
+        self.page.mouse.move(x, y + box["height"] / 2)
+        self.page.mouse.up()
+        edit, = self.sent("updateEvent")
+        self.assertEqual(item["revision"], edit["revision"])
+        self.page.clock.run_for(20)
+        self.el("#events .ev").last.click()
+        self.el("#edit-open").click()
+        expect(self.el("#edit-save")).to_have_count(0)
+        self.receive("updateResult", dict(ok=True, id=item["id"], operationId=edit["operationId"]))
+        expect(self.el(".insp-title")).to_have_text(other["subject"])
+        self.el("#edit-open").click()
+        expect(self.el("#edit-subject")).to_have_value(other["subject"])
+
+    def test_pending_reminder_cannot_replace_a_new_selection_or_write(self):
+        item = dict(MEETING, canSetReminders=True, reminders=[15])
+        other = dict(item, id="b", subject="Ещё одна", startLocal="2026-12-21T13:00",
+                     endLocal="2026-12-21T14:00")
+        self.state(item, other)
+        for card in [self.el("#events .ev").first, self.el("#events .ev").last]:
+            card.click()
+            self.el(".rem-pick .rem").click()
+            self.el('.rem-pick [data-minutes="5"]').click()
+        sent, = self.sent("setReminders")
+        self.assertEqual(("a", "first", [5]), (sent["id"], sent["revision"], sent["reminders"]))
+        self.receive("remindersResult", dict(ok=True, id=item["id"], operationId=sent["operationId"]))
+        expect(self.el(".insp-title")).to_have_text(other["subject"])
+
+    def test_move_blocks_update_and_session_reset_invalidates_request(self):
+        item = dict(MEETING, canEdit=True, canRespond=False, canMove=True, canCopy=True)
+        self.receive("state", dict(calendars=[CALENDAR, dict(HOME, canCreate=True)], events=[item]))
+        self.el("#events .ev").click(button="right")
+        self.el('.menu-sub[data-part="move"]').hover()
+        self.el("[data-move]").click()
+        self.transfer_preview()
+        self.el("#transfer-move").click()
+        move, = self.sent("moveEvent")
+        self.assertEqual(("a", "first", HOME["id"]), (move["id"], move["revision"], move["calendarId"]))
+        self.assertFalse(move["wholeSeries"])
+        self.receive("accounts", {})
+        self.el(".settings-nav [data-section=updates]").click()
+        self.receive("updateStatus", dict(state="ready", running="1.5.2", version="1.6.0"))
+        self.el("#update-install").click()
+        self.assertFalse(self.sent("installUpdate"))
+        self.receive("resetSession", None)
+        expect(self.el(".overlay.open, #events .ev, .cal-row, .insp-title, .plan-slot")).to_have_count(0)
+        expect(self.el('a[href]')).to_have_count(0)
+        self.state(dict(item, id="b", subject="Новая учётная запись"))
+        self.el("#events .ev").click()
+        self.receive("moveResult", dict(ok=True, id=item["id"], operationId=move["operationId"]))
+        expect(self.el(".insp-title")).to_have_text("Новая учётная запись")
+
+    def test_move_series_requires_explicit_confirmation(self):
+        item = dict(MEETING, canEdit=True, canRespond=False, recurring=True, canMove=True, canCopy=True)
+        self.receive("state", dict(calendars=[CALENDAR, dict(HOME, canCreate=True)], events=[item]))
+        for confirm in [False, True]:
+            self.el("#events .ev").click(button="right")
+            self.el('.menu-sub[data-part="move"]').hover()
+            self.el("[data-move]").click()
+            self.transfer_preview()
+            expect(self.el("#transfer-dialog")).to_contain_text(HOME["name"])
+            expect(self.el("#transfer-series")).not_to_be_checked()
+            expect(self.el("#transfer-move")).to_be_disabled()
+            expect(self.el("#transfer-cancel")).to_be_focused()
+            self.assertFalse(self.sent("moveEvent"))
+            if confirm:
+                self.el("#transfer-series").check()
+                self.el("#transfer-move").click()
+            else:
+                self.page.keyboard.press("Escape")
+        command, = self.sent("moveEvent")
+        self.assertTrue(command["wholeSeries"])
+        self.assertEqual(item["revision"], command["revision"])
+
+    def test_calendar_without_delete_permission_allows_edit_but_not_move(self):
+        item = dict(MEETING, canEdit=True, canDelete=False, canRespond=False)
+        self.receive("state", dict(calendars=[CALENDAR, dict(HOME, canCreate=True)], events=[item]))
+        self.el("#events .ev").click(button="right")
+        expect(self.el(".menu-sub[data-part=move]")).to_be_hidden()
+        self.el("#edit-open").click()
+        self.assertTrue(self.el("#edit-calendar").evaluate("el => el.inert"))
+        expect(self.el("#edit-subject")).to_be_editable()
+
+    def test_reset_erases_edit_draft_and_cancels_pending_invitation(self):
+        self.el("#events .ev").click()
+        self.el("#my-status").click()
+        self.el("#status-menu [data-response=accepted]").click()
+        expect(self.el("#notify-overlay")).to_be_visible()
+        self.receive("resetSession", None)
+        self.page.clock.fast_forward(6000)
+        self.assertFalse(self.sent("respond"))
+        self.state(dict(MEETING, canRespond=False, canEdit=True))
+        self.el("#events .ev").click()
+        self.el("#edit-open").click()
+        self.el("#edit-subject").fill("Старый черновик")
+        self.receive("resetSession", None)
+        expect(self.el("#edit-subject, a[href], #events .ev, #edit-save")).to_have_count(0)
+        self.assertNotIn(MEETING["subject"], self.el("body").text_content())
+
+    def test_creation_loses_write_access_without_silent_calendar_switch(self):
+        self.receive("state", dict(calendars=[CALENDAR, dict(HOME, canCreate=True)], events=[]))
+        self.new_event()
+        self.el("#new-calendar .picker-value").click()
+        self.el('#new-calendar [data-id="icloud:home"]').click()
+        self.receive("state", dict(calendars=[CALENDAR, HOME], events=[]))
+        expect(self.el("#new-calendar .picker-value")).to_have_text("Выбери календарь")
+        self.el("#new-save").click()
+        self.assertFalse(self.sent("createEvent"))
+        self.el("#new-calendar .picker-value").click()
+        self.el('#new-calendar [data-id="exchange:test"]').click()
+        self.el("#new-save").click()
+        command, = self.sent("createEvent")
+        self.assertEqual(CALENDAR["id"], command["calendarId"])
+
+    def test_inbox_counts_all_conflicts_from_compact_response(self):
+        invitation = dict(MEETING, conflictCount=4, conflicts=[dict(calendarId=CALENDAR["id"], subject="Занято")])
+        self.receive("state", dict(events=[invitation], calendars=[CALENDAR], inbox=[invitation]))
+        self.el("#open-inbox").click()
+        expect(self.el(".invitation")).to_contain_text("«Занято» и ещё 3")
+
+    def test_password_must_match_login_and_is_cleared_on_close(self):
+        profile = dict(exchange=dict(server="mail.example.com", userName="test", hasPassword=True),
+                       icloud=dict(userName="home@example.com", hasPassword=True))
+        self.receive("accounts", profile)
+        expect(self.el('.settings-content[data-section="accounts"] .dialog-section')).to_have_text(["Exchange", "iCloud"])
+        self.el("#acc-ews-pass").fill(" test ")
+        self.el("#acc-ews-server").fill("other.example.com")
+        self.el("#acc-test").click()
+        self.assertFalse(self.sent("testAccounts"))
+        expect(self.el("#acc-ews-pass")).to_have_value("")
+        expect(self.el("#acc-error")).to_contain_text("Exchange")
+        self.el("#acc-ews-pass").fill(" test ")
+        self.el("#acc-icloud-user").fill("other@example.com")
+        self.el("#acc-save").click()
+        self.assertFalse(self.sent("saveAccounts"))
+        expect(self.el("#acc-error")).to_contain_text("Apple ID")
+        self.el("#acc-icloud-pass").fill("new")
+        self.el("#acc-save").click()
+        saved, = self.sent("saveAccounts")
+        self.assertEqual(set(saved), {"exchange", "icloud"})
+        self.assertEqual(" test ", saved["exchange"]["password"])
+        self.receive("accountsResult", dict(ok=True, close=True))
+        for field in ["#acc-ews-pass", "#acc-icloud-pass"]:
+            expect(self.el(field)).to_have_value("")
+        self.receive("accounts", profile)
+        self.el("#acc-ews-pass").fill("x")
+        self.el("#acc-cancel").click()
+        expect(self.el("#acc-ews-pass")).to_have_value("")
+
+    def test_create_at_2355_sets_tomorrows_end(self):
+        self.page.clock.fast_forward(13 * 3600_000 + 53 * 60_000)
+        self.new_event()
+        expect(self.el("#new-next-day")).to_be_checked()
+        expect(self.el("#new-end-label")).to_contain_text("22 декабря")
+        self.el("#new-next-day").uncheck()
+        self.el("#new-save").click()
+        self.assertFalse(self.sent("createEvent"))
+        self.el("#new-next-day").check()
+        self.el("#new-save").click()
+        event, = self.sent("createEvent")
+        self.assertEqual("2026-12-21T23:55:00", event["startLocal"])
+        self.assertEqual("2026-12-22T00:55:00", event["endLocal"])
+        self.assertFalse(event["fromSearch"])
+
+    def test_drag_to_midnight_saves_exact_end_of_day(self):
+        self.receive("settings", dict(secondMonitor=True, expandMonitorHours=True))
+        row = self.el(".hour-row").last.bounding_box()
+        self.page.mouse.move(200, row["y"])
+        self.page.mouse.down()
+        self.page.mouse.move(200, row["y"] + row["height"] - 1)
+        self.page.mouse.up()
+        expect(self.el("#new-next-day")).to_be_checked()
+        self.el("#new-subject").fill("До полуночи")
+        self.el("#new-save").click()
+        event, = self.sent("createEvent")
+        self.assertEqual("2026-12-21T23:00:00", event["startLocal"])
+        self.assertEqual("2026-12-22T00:00:00", event["endLocal"])
+
+    def test_create_requires_loaded_range_even_if_draft_was_opened_earlier(self):
+        self.new_event()
+        self.receive("state", dict(calendars=[CALENDAR], events=[], loadedFrom="2026-12-14T10:00",
+                                   loadedTo="2026-12-21T10:30"))
+        self.el("#new-save").click()
+        expect(self.el("#new-error")).to_contain_text("загруженном периоде")
+        self.el("#new-end").fill("10:30")
+        self.el("#new-cancel").click()
+        self.next_day()
+        self.el("#new-event").click()
+        expect(self.el("#new-overlay")).to_be_hidden()
+        self.assertFalse(self.sent("createEvent"))
+
+    def test_unchanged_snapshot_and_title_do_not_rebuild_grid(self):
+        self.el("#events .ev").click()
+        self.page.evaluate("""() => {
+            window.saved = [document.querySelector('.cal-row'), document.querySelector('#events .ev')];
+        }""")
+        self.state(MEETING)
+        self.receive("state", dict(events=[dict(MEETING, subject="Новая тема")], calendars=[CALENDAR],
+                                   loadedFrom="2026-12-14T10:00", loadedTo="2027-02-10T10:00"))
+        self.assertTrue(self.page.evaluate("saved.every(node => node.isConnected)"))
+        expect(self.el(".ev.selected .ev-title")).to_have_text("Новая тема")
+        expect(self.el("#events .ev")).to_have_attribute("title", "10:00 — 11:00\nНовая тема")
+        expect(self.el(".insp-title")).to_have_text("Новая тема")
+
     def test_exchange_error_and_new_response(self):
         self.el("#events .ev").click()
         self.el("#my-status").click()
         self.el("#status-menu [data-response=accepted]").click()
+        self.invitation_details()
         self.el("#notify-no").click()
         self.assertFalse(self.sent("respond")[0]["notify"])
-        self.receive("respondFailed", dict(id="a", message="Exchange не подтвердил ответ"))
+        self.assertEqual(MEETING["revision"], self.sent("respond")[0]["revision"])
+        self.receive("respondFailed", dict(id="a", message="Exchange не подтвердил ответ",
+                                           operationId=self.sent("respond")[0]["operationId"]))
         self.assertIn("не подтвердил", self.el("#toast").inner_text())
         self.assertFalse(self.el("#my-status.status-sending").count())
         self.assertIn("Нет ответа", self.el("#my-status").inner_text())
@@ -1072,6 +1453,32 @@ class DayTests(unittest.TestCase):
         self.el("#new-save").click()
         created, = self.sent("createEvent")
         self.assertTrue(created["startLocal"].startswith("2026-12-21T11:30"))
+        self.assertTrue(created["fromSearch"])
+
+    def test_search_distant_day_requires_fresh_full_data_and_no_source_errors(self):
+        source = dict(group="Exchange", lastSuccessUtc="2026-12-21T06:02:00Z",
+                      fullSuccessUtc="2026-12-21T05:51:00Z")
+        self.receive("syncStatus", dict(sources=[source]))
+        self.assertTrue(self.el(".plan-slot").count())
+        self.el('#mini-grid [data-date="2026-12-28"]').click()
+        expect(self.el(".plan-slot")).to_have_count(0)
+        self.el('[data-plan="refresh"]').click()
+        self.assertEqual(1, len(self.sent("refresh")))
+        source.update(fullSuccessUtc=source["lastSuccessUtc"])
+        self.receive("syncStatus", dict(sources=[source]))
+        self.receive("refreshDone", dict(ok=True))
+        self.el(".plan-slot").first.click()
+        self.el("#new-subject").fill("План")
+        self.receive("syncStatus", dict(sources=[dict(source, failed=True)]))
+        self.el("#new-save").click()
+        expect(self.el("#slot-warning")).to_be_visible()
+        self.assertFalse(self.sent("createEvent"))
+        self.el("#new-cancel").click()
+        expect(self.el(".plan-slot")).to_have_count(0)
+        self.new_event()
+        self.el("#new-save").click()
+        direct, = self.sent("createEvent")
+        self.assertFalse(direct["fromSearch"])
 
     def test_missing_stale_or_partial_data_do_not_propose_free_time(self):
         cloud = dict(group="iCloud")
@@ -1119,6 +1526,7 @@ class DayTests(unittest.TestCase):
         self.el("#my-status").click()
         self.el("#status-menu [data-response=accepted]").click()
         self.assertFalse(self.sent("respond"))
+        self.invitation_details(invitation)
         self.el("#notify-no").click()
         self.assertFalse(self.sent("respond")[0]["notify"])
         self.el("[data-plan=inbox]").click()

@@ -1,12 +1,12 @@
 param(
     [string]$IsccPath = "",
-    [string]$Version = "1.5.2"
+    [string]$Version = "1.9.1"
 )
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Version must be major.minor.patch.' }
 $repo = Split-Path $PSScriptRoot -Parent
 $artifacts = Join-Path $repo 'artifacts'
-$publish = Join-Path $artifacts "publish-$Version-win-x64"
+$publish = Join-Path $artifacts "publish-$Version-win-x64-$([Guid]::NewGuid().ToString('N'))"
 if (!$IsccPath) {
     $candidates = @(
         "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe",

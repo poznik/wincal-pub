@@ -1,0 +1,9 @@
+#monitor-strip .monitor-pair { display: flex; align-items: center; gap: clamp(6px, .75vw, 14px); min-width: 0; }
+#monitor-strip .monitor-pair > :first-child { flex: 1; }
+#monitor-strip button.monitor-call {
+  display: grid; place-items: center; flex: none; width: clamp(34px, 3.4vw, 52px); aspect-ratio: 1;
+  background: var(--primary-bg); color: #fff; border-radius: 50%; cursor: pointer;
+}
+#monitor-strip .monitor-call[hidden] { display: none; }
+#monitor-strip .monitor-call:hover { filter: brightness(1.09); }
+#monitor-strip .monitor-call:active { filter: brightness(.9); }

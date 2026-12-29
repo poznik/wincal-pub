@@ -33,7 +33,6 @@ if (env.TryGetValue("EWS_SERVER", out var server) && server.Length > 0)
         Email = env.GetValueOrDefault("EWS_EMAIL", ""),
         UserName = env.GetValueOrDefault("EWS_USERNAME", ""),
         Password = env.GetValueOrDefault("EWS_PASSWORD", ""),
-        VerifySsl = env.GetValueOrDefault("EWS_VERIFY_SSL", "true") != "false",
     }));
 }
 

@@ -26,6 +26,7 @@ public sealed record SeriesRule
 
     public required SeriesFrequency Frequency { get; init; }
     public int Interval { get; init; } = 1;
+    public DayOfWeek WeekStart { get; init; } = DayOfWeek.Monday;
 
     /// <summary>Дни недели: у недельного ряда — все, у «второго вторника» — один.</summary>
     public IReadOnlyList<DayOfWeek> Days { get; init; } = [];
@@ -54,7 +55,8 @@ public sealed record SeriesRule
         {
             var eq = piece.IndexOf('=');
             if (eq <= 0) throw new NotSupportedException(Unsupported);
-            parts[piece[..eq]] = piece[(eq + 1)..];
+            if (eq == piece.Length - 1 || !parts.TryAdd(piece[..eq], piece[(eq + 1)..]))
+                throw new NotSupportedException(Unsupported);
         }
 
         string? Take(string name) => parts.Remove(name, out var value) ? value : null;
@@ -72,8 +74,11 @@ public sealed record SeriesRule
         };
         var interval = Take("INTERVAL") is { } i ? Number(i) : 1;
         int? count = Take("COUNT") is { } c ? Number(c) : null;
-        var until = Take("UNTIL") is { } u ? ParseUntil(u) : (DateOnly?)null;
-        Take("WKST");   // с какого дня считать неделю, на состав ряда почти не влияет
+        var until = Take("UNTIL") is { } u ? ParseUntil(u, startLocal) : (DateOnly?)null;
+        if (count.HasValue && until.HasValue || until < DateOnly.FromDateTime(startLocal))
+            throw new NotSupportedException(Unsupported);
+        var weekStart = Array.IndexOf(DayCodes, Take("WKST")?.ToUpperInvariant() ?? "MO");
+        if (weekStart < 0) throw new NotSupportedException(Unsupported);
 
         var days = new List<DayOfWeek>();
         int? weekIndex = null;
@@ -86,8 +91,12 @@ public sealed record SeriesRule
             if (code.Length > 2) weekIndex = Number(code[..^2]);
         }
         // Apple пишет «второй вторник» и так: BYDAY=TU;BYSETPOS=2
-        if (Take("BYSETPOS") is { } position && days.Count == 1 && weekIndex is null)
+        if (Take("BYSETPOS") is { } position)
+        {
+            // Выбор позиции в наборе нескольких дней нельзя выразить списком дней EWS.
+            if (days.Count != 1 || weekIndex is not null) throw new NotSupportedException(Unsupported);
             weekIndex = Number(position);
+        }
 
         int? monthDay = Take("BYMONTHDAY") is { } d ? Number(d) : null;
         int? month = Take("BYMONTH") is { } m ? Number(m) : null;
@@ -109,7 +118,8 @@ public sealed record SeriesRule
 
             case SeriesFrequency.Weekly:
                 if (monthDay is not null || month is not null || relative) throw new NotSupportedException(Unsupported);
-                return rule with { Days = days.Count > 0 ? days : [startLocal.DayOfWeek] };
+                return rule with { Days = days.Count > 0 ? days : [startLocal.DayOfWeek],
+                    WeekStart = (DayOfWeek)weekStart };
 
             case SeriesFrequency.Monthly:
                 if (month is not null) throw new NotSupportedException(Unsupported);
@@ -139,24 +149,44 @@ public sealed record SeriesRule
             ? throw new NotSupportedException(Unsupported)
             : this;
 
-    private static DateOnly ParseUntil(string value)
+    internal string Description()
     {
-        if (value.Length >= 16 && value.EndsWith('Z') &&
-            DateTime.TryParseExact(value, "yyyyMMdd'T'HHmmss'Z'", CultureInfo.InvariantCulture,
-                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var utc))
-            return DateOnly.FromDateTime(utc.ToLocalTime());
+        static string Day(DayOfWeek day) => CultureInfo.GetCultureInfo("ru-RU").DateTimeFormat.GetAbbreviatedDayName(day);
+        var text = Frequency switch
+        {
+            SeriesFrequency.Daily => Interval == 1 ? "Ежедневно" : $"Раз в {Interval} дн.",
+            SeriesFrequency.Weekly => (Interval == 1 ? "Еженедельно" : $"Раз в {Interval} нед.")
+                + ", " + string.Join(", ", Days.Select(Day)),
+            SeriesFrequency.Monthly => Interval == 1 ? "Ежемесячно" : $"Раз в {Interval} мес.",
+            _ => "Ежегодно, " + CultureInfo.GetCultureInfo("ru-RU").DateTimeFormat.GetMonthName(Month!.Value),
+        };
+        if (WeekIndex is { } week)
+            text += ", " + Day(Days[0]) + (week == -1 ? " (последний)" : $" (№ {week})");
+        if (DayOfMonth is { } date) text += $", {date}-го числа";
+        return text + (Count is { } count ? $" · всего {count}" :
+            Until is { } last ? $" · по {last:dd.MM.yyyy}" : " · без окончания");
+    }
 
-        return value.Length >= 8 &&
-               DateOnly.TryParseExact(value[..8], "yyyyMMdd", CultureInfo.InvariantCulture,
-                   DateTimeStyles.None, out var date)
-            ? date
-            : throw new NotSupportedException(Unsupported);
+    private static DateOnly ParseUntil(string value, DateTime startLocal)
+    {
+        if (DateOnly.TryParseExact(value, "yyyyMMdd", CultureInfo.InvariantCulture,
+                DateTimeStyles.None, out var date)) return date;
+        var zulu = value.EndsWith('Z');
+        if (!DateTime.TryParseExact(value, zulu ? "yyyyMMdd'T'HHmmss'Z'" : "yyyyMMdd'T'HHmmss",
+                CultureInfo.InvariantCulture, zulu ? DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal
+                    : DateTimeStyles.None, out var stamp))
+            throw new NotSupportedException(Unsupported);
+        var local = zulu ? stamp.ToLocalTime() : stamp;
+        // EWS включает день целиком. Если граница раньше начала, этот день уже не входит.
+        return DateOnly.FromDateTime(local.TimeOfDay < startLocal.TimeOfDay ? local.AddDays(-1) : local);
     }
 
     public string ToRRule()
     {
         var parts = new List<string> { $"FREQ={Frequency.ToString().ToUpperInvariant()}" };
         if (Interval > 1) parts.Add($"INTERVAL={Interval}");
+        if (Frequency == SeriesFrequency.Weekly && WeekStart != DayOfWeek.Monday)
+            parts.Add($"WKST={DayCodes[(int)WeekStart]}");
         if (Month is not null) parts.Add($"BYMONTH={Month}");
         if (DayOfMonth is not null) parts.Add($"BYMONTHDAY={DayOfMonth}");
         if (Days.Count > 0)
@@ -172,7 +202,7 @@ public sealed record SeriesRule
     }
 }
 
-/// <summary>Ряд повторов целиком — то, что переезжает из источника в источник.</summary>
+/// <summary>Полная запись для переноса. У одиночной встречи нет правила повтора.</summary>
 public sealed record EventSeries
 {
     public required string Subject { get; init; }
@@ -184,7 +214,11 @@ public sealed record EventSeries
     public string? Location { get; init; }
     public string? Body { get; init; }
 
-    public required SeriesRule Rule { get; init; }
+    public SeriesRule? Rule { get; init; }
+    public bool Private { get; init; }
+    public bool Free { get; init; }
+    public string? Revision { get; init; }
+    internal string? SourceZone { get; init; }
 
     /// <summary>Начала вхождений, удалённых из ряда.</summary>
     public IReadOnlyList<DateTime> DeletedUtc { get; init; } = [];

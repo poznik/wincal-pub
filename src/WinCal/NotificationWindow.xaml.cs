@@ -24,14 +24,15 @@ internal partial class NotificationWindow : Window
     }
     private readonly ObservableCollection<Card> _cards = [];
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private readonly Action<string, string?> _onAction;
+    private readonly NotificationAction _onAction;
     private readonly IntPtr _handle;
     private string _corner = "bottom-left";
     private Rectangle _area;
     private long? _hoverSince;
+    private string? _fixedScreen;
     internal string MonitorName { get; private set; }
 
-    internal NotificationWindow(Screen screen, Action<string, string?> onAction)
+    internal NotificationWindow(Screen screen, NotificationAction onAction)
     {
         InitializeComponent();
         MonitorName = screen.DeviceName;
@@ -57,7 +58,12 @@ internal partial class NotificationWindow : Window
         // Во время SizeChanged у HWND ещё может быть прежняя высота.
         SizeChanged += (_, _) => Dispatcher.InvokeAsync(Position, DispatcherPriority.Loaded);
         DpiChanged += (_, _) => Dispatcher.InvokeAsync(() => SetArea(_area));
-        ContentRendered += (_, _) => { Position(); Opacity = 1; };
+        ContentRendered += (_, _) =>
+        {
+            if (!IsVisible || _fixedScreen != null && SelectedScreen() == null) return;
+            Position();
+            Opacity = 1;
+        };
         MouseEnter += (_, _) => _hoverSince = Environment.TickCount64;
         MouseLeave += (_, _) => ResumeTimeouts();
         _timer.Tick += (_, _) => Tick(DateTime.UtcNow, Environment.TickCount64);
@@ -66,6 +72,7 @@ internal partial class NotificationWindow : Window
 
     internal void Push(string? key, MeetingAlert.Content content, DateTime end, UiSettings options)
     {
+        _fixedScreen = NotificationCards.FixedScreen(options.NotificationMonitor) ? options.NotificationMonitor : null;
         _corner = options.NotificationCorner;
         var seconds = options.NotificationSeconds is 0 or 10 or 30 or 60 ? options.NotificationSeconds : 30;
         var tick = Environment.TickCount64;
@@ -89,18 +96,20 @@ internal partial class NotificationWindow : Window
     }
 
     // Если встречу перенесли, отменили или поменяли ссылку, не оставляем устаревших действий.
-    internal void Refresh(IReadOnlyList<CalEvent> events, IEnumerable<string> starts, DateTime now)
+    internal void Refresh(IReadOnlyList<CalEvent> events, IEnumerable<string> starts, DateTime now,
+        PresentationSettings? privacy = null, UiSettings? options = null)
     {
         foreach (var card in _cards.ToArray())
         {
             if (card.Key is null) continue; // пример из настроек
             var e = events.FirstOrDefault(e => e.Key == card.Key);
-            if (e is null || e.AllDay || e.MyResponse == ResponseKind.Declined || now >= e.EndUtc)
+            if (e is null || e.AllDay || e.MyResponse == ResponseKind.Declined || now >= e.EndUtc ||
+                options != null && !NotificationCards.Allowed(options, e))
             {
                 Dismiss(card);
                 continue;
             }
-            var content = MeetingAlert.Describe(e, MeetingAlert.Minutes(e, now), now, starts.Contains(e.Key));
+            var content = MeetingAlert.Describe(e, MeetingAlert.Minutes(e, now), now, starts.Contains(e.Key), privacy);
             if (content != card.Content || card.EndUtc != e.EndUtc)
                 _cards[_cards.IndexOf(card)] = card with { Content = content, EndUtc = e.EndUtc };
         }
@@ -111,7 +120,7 @@ internal partial class NotificationWindow : Window
         if (sender is not Button { DataContext: Card card, Tag: string action }) return;
         Dismiss(card);
         // Тестовые кнопки ничего не меняют и не открывают ссылок.
-        if (card.Key != null && action != "dismiss") _onAction(action, card.Key);
+        if (card.Key != null && action != "dismiss") _onAction(action, card.Key, card.Content);
     }
 
     private void Dismiss(Card card)
@@ -136,10 +145,26 @@ internal partial class NotificationWindow : Window
                 Dismiss(card);
         if (_cards.Count == 0) return;
 
-        // При отключении экрана или переносе панели задач возвращаем карточки в рабочую область.
-        var screen = Screen.AllScreens.FirstOrDefault(s => s.DeviceName == MonitorName) ?? ActiveScreen(false);
+        // Автоматический выбор допускает перенос. Фиксированный экран
+        // проверяем по пути устройства: имя DISPLAY1 могло перейти проектору.
+        var screen = _fixedScreen != null ? SelectedScreen() :
+            Screen.AllScreens.FirstOrDefault(s => s.DeviceName == MonitorName) ?? ActiveScreen(false);
+        if (screen == null) return;
         MonitorName = screen.DeviceName;
         if (_area != screen.WorkingArea) SetArea(screen.WorkingArea);
+    }
+
+    private Screen? SelectedScreen()
+    {
+        try
+        {
+            var screen = NotificationScreens.Resolve(_fixedScreen);
+            if (screen?.DeviceName == MonitorName) return screen;
+        }
+        catch (Exception) { /* При смене конфигурации дисплеев не показываем содержимое. */ }
+        Opacity = 0;
+        Close();
+        return null;
     }
 
     internal static Screen ActiveScreen(bool pointer)

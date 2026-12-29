@@ -1,0 +1,69 @@
+/* Одна и та же кнопка остаётся на всех вкладках, в том числе
+   с убранным сайдбаром и на узкой половине экрана. */
+#privacy-open {
+  display: flex; align-items: center; gap: 5px;
+  padding: 4px 6px; margin-right: 5px; border: 0; border-radius: 8px;
+  background: none; font: inherit; color: var(--text); white-space: nowrap;
+}
+#privacy-open span:empty, #privacy-open .eye-off { display: none; }
+#privacy-open:hover, #privacy-open[aria-expanded=true] { background: var(--hover); }
+body[data-privacy]:not([data-privacy=normal]) #privacy-open {
+  background: var(--primary-bg); color: #fff; font-weight: 500;
+}
+body[data-privacy]:not([data-privacy=normal]) #privacy-open .eye-off { display: block; }
+#privacy-left { font-variant-numeric: tabular-nums; }
+@media (max-width: 1330px) { #privacy-label { display: none; } }
+@media (max-width: 780px) {
+  #privacy-left { display: none; }
+  #privacy-open { margin-right: 0; padding-inline: 4px; }
+}
+@media (max-width: 719px) {
+  .toolbar .segmented button { padding-inline: 4px; font-size: 12px; }
+  .toolbar #update-open { margin-right: 1px; }
+  .toolbar .insp-toggle { width: 26px; }
+}
+body[data-privacy]:not([data-privacy=normal])
+  :is(#new-event, #open-search, #update-open, #open-settings, #open-inbox, #monitor-find) { display: none; }
+body[data-privacy=maximum] .cal-groups { visibility: hidden; }
+
+#privacy-menu {
+  position: fixed; z-index: 90; top: var(--privacy-top);
+  width: min(332px, 100vw - 16px); max-height: calc(100vh - var(--privacy-top) - 8px); overflow: auto;
+  padding: 14px; border-radius: 14px; border: 1px solid var(--panel-line);
+  color: var(--text); background: var(--card); line-height: 1.4;
+  box-shadow: 0 10px 32px rgb(0 0 0 / 18%), 0 2px 6px rgb(0 0 0 / 7%);
+  -webkit-app-region: no-drag;
+}
+#privacy-menu header { display: flex; justify-content: space-between; align-items: center; }
+#privacy-menu h2 { font-size: 15px; font-weight: 600; }
+#privacy-status { color: var(--action); font-size: 12px; }
+#privacy-menu button {
+  border: none; border-radius: 7px; color: inherit; background: none;
+  font: inherit; text-align: left;
+}
+#privacy-duration {
+  display: flex; margin: 12px 0 6px; padding: 3px; border-radius: 10px;
+  background: var(--hover);
+}
+#privacy-duration button { flex: auto; padding: 4px; text-align: center; font-size: 12px; }
+#privacy-duration button[aria-pressed=true] {
+  font-weight: 500; background: var(--card); box-shadow: 0 1px 3px #0002;
+}
+#privacy-modes { margin-inline: -6px; }
+#privacy-modes button { position: relative; display: block; width: 100%; padding: 6px 6px 6px 27px; }
+#privacy-modes button:hover { background: var(--hover); }
+#privacy-modes button[aria-pressed=true]::before {
+  content: ''; position: absolute; left: 10px; top: 10px; width: 5px; height: 9px;
+  border: solid var(--action); border-width: 0 2px 2px 0; transform: rotate(45deg);
+}
+#privacy-modes b { font-weight: 550; }
+#privacy-modes button[aria-pressed=true] b { color: var(--action); }
+#privacy-modes span, #privacy-menu p { display: block; color: var(--subtle); font-size: 12px; }
+#privacy-note { margin: 6px 0 12px; }
+#privacy-menu label {
+  display: flex; align-items: center; gap: 7px; font-weight: 500;
+  border-top: 1px solid var(--panel-line); padding: 10px 0 5px;
+}
+#privacy-pipe { width: 15px; height: 15px; accent-color: var(--primary-bg); }
+#privacy-shortcut { margin-top: 11px; }
+#privacy-menu #privacy-shortcut.unavailable { color: var(--notice-fg); }

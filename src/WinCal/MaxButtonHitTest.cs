@@ -40,11 +40,7 @@ internal sealed class MaxButtonHitTest
     public void SetBounds(double x, double y, double width, double height) =>
         _bounds = new Rect(x, y, width, height);
 
-    public void Attach()
-    {
-        if (PresentationSource.FromVisual(_window) is HwndSource source)
-            source.AddHook(Hook);
-    }
+    public void Attach(HwndSource source) => source.AddHook(Hook);
 
     private IntPtr Hook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
@@ -85,7 +81,7 @@ internal sealed class MaxButtonHitTest
         if (_bounds.IsEmpty) return false;
 
         // В lParam лежат экранные координаты: X в младшем слове, Y в старшем
-        var packed = lParam.ToInt32();
+        var packed = unchecked((int)lParam.ToInt64());
         // Полное имя: с UseWindowsForms в проекте два разных типа Point
         var screen = new System.Windows.Point(
             (short)(packed & 0xFFFF), (short)((packed >> 16) & 0xFFFF));

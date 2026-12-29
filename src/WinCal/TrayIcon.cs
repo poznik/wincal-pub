@@ -3,6 +3,7 @@ using System.IO;
 using System.Windows;
 
 using WinCal.Core.Diagnostics;
+using WinCal.Core.Settings;
 using WinCal.Updates;
 
 using Forms = System.Windows.Forms;
@@ -25,7 +26,41 @@ internal sealed class TrayIcon : IDisposable
 
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("Открыть", null, (_, _) => Restore());
-        menu.Items.Add("Календари…", null, (_, _) => _window.ShowAccounts());
+        var accounts = menu.Items.Add("Календари…", null, (_, _) => _window.ShowAccounts());
+        var join = new Forms.ToolStripMenuItem("Подключиться к встрече", null, (_, _) => _window.JoinNearest());
+        if (_window.JoinKeyAvailable) join.ShortcutKeyDisplayString = "Ctrl+Alt+Shift+J";
+        menu.Items.Add(join);
+        var toggle = new Forms.ToolStripMenuItem("Скрыть детали", null, (_, _) => _window.TogglePrivacy());
+        if (_window.PrivacyKeyAvailable) toggle.ShortcutKeyDisplayString = "Ctrl+Alt+Shift+P";
+        menu.Items.Add(toggle);
+        var privacy = new Forms.ToolStripMenuItem("Приватность");
+        var modes = new Dictionary<string, Forms.ToolStripMenuItem>();
+        foreach (var (mode, title) in new[]
+        {
+            (PresentationSettings.Normal, "Обычный режим"),
+            (PresentationSettings.Personal, "Скрыть личное"),
+            (PresentationSettings.Busy, "Только занятость"),
+            (PresentationSettings.Maximum, "Максимальный"),
+        })
+        {
+            var item = new Forms.ToolStripMenuItem(title, null, (_, _) => _window.ChoosePrivacy(mode, 0));
+            modes.Add(mode, item);
+            privacy.DropDownItems.Add(item);
+        }
+        privacy.DropDownItems.Add(new Forms.ToolStripSeparator());
+        foreach (var minutes in new[] { 30, 60 })
+            privacy.DropDownItems.Add($"Включить на {minutes} минут", null,
+                (_, _) => _window.ChoosePrivacy(_window.Presentation.LastMode, minutes));
+        menu.Items.Add(privacy);
+        menu.Opening += (_, _) =>
+        {
+            var state = _window.Presentation;
+            accounts.Enabled = _update.Enabled = !state.Active;
+            join.Enabled = state.Mode is PresentationSettings.Normal or PresentationSettings.Personal;
+            toggle.Text = state.Active ? "Показать детали" : modes[state.LastMode].Text;
+            foreach (var pair in modes) pair.Value.Checked = pair.Key == state.Mode;
+            privacy.Text = state.UntilUtc is { } end ? $"Приватность до {end.ToLocalTime():HH:mm}" : "Приватность";
+        };
         _update.Click += (_, _) => _window.ShowUpdates();
         menu.Items.Add(_update);
 

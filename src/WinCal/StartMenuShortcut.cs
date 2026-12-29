@@ -97,6 +97,9 @@ internal static class StartMenuShortcut
     public static int PointPinnedIconsAt(string targetExe, string icon)
     {
         if (!System.IO.Directory.Exists(PinnedFolder)) return 0;
+        var stamp = System.IO.Directory.GetLastWriteTimeUtc(PinnedFolder);
+        if (_lastScan == (targetExe, icon, stamp) && Environment.TickCount64 - _lastScanTick < 300_000)
+            return 0;
 
         var changed = 0;
         foreach (var path in System.IO.Directory.EnumerateFiles(PinnedFolder, "*.lnk"))
@@ -129,8 +132,13 @@ internal static class StartMenuShortcut
                 Marshal.FinalReleaseComObject(link);
             }
         }
+        _lastScan = (targetExe, icon, stamp);
+        _lastScanTick = Environment.TickCount64;
         return changed;
     }
+
+    private static (string Target, string Icon, DateTime Stamp)? _lastScan;
+    private static long _lastScanTick;
 
     private const int MaxPath = 260;
     private const int SHCNE_UPDATEITEM = 0x00002000;

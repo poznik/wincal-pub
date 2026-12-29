@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using WinCal.Core.Settings;
 
 namespace WinCal.Core.Model;
 
@@ -7,19 +8,36 @@ namespace WinCal.Core.Model;
 public static class MeetingAlert
 {
     public sealed record Content(string Heading, string Subject, string When,
-        bool CanJoin, bool CanRemind, bool CanSnooze);
+        bool CanJoin, bool CanRemind, bool CanSnooze, string JoinLabel = "Подключиться",
+        string? Domain = null, string? Revision = null, string? JoinUrl = null)
+    {
+        public string TimeAndDomain => Domain is null ? When : $"{When} · {Domain}";
+    }
 
     // У карточки WinCal и системного уведомления одни и те же действия.
-    public static Content Describe(CalEvent e, int minutes, DateTime now, bool hasStart)
+    public static Content Describe(CalEvent e, int minutes, DateTime now, bool hasStart,
+        PresentationSettings? privacy = null)
     {
         var start = e.StartUtc.ToLocalTime();
         var end = e.EndUtc.ToLocalTime();
         var date = start.Date == now.ToLocalTime().Date ? "" : start.ToString("d MMMM, ", Russian);
         var endDate = end.Date == start.Date ? "" : end.ToString("d MMMM, ", Russian);
-        return new Content(Title(minutes), e.Subject, $"{date}{start:HH:mm} — {endDate}{end:HH:mm}",
-            !string.IsNullOrWhiteSpace(e.JoinUrl),
-            e.StartUtc > now && !hasStart && !e.Reminders.Contains(0),
-            now.AddMinutes(5) < e.EndUtc);
+        var masked = privacy?.Masks(e) == true;
+        var hidden = e.Private || masked;
+        var links = hidden || privacy == null ? [] : MeetingLinks.Resolve(e, privacy.MeetingDomains)
+            .Where(l => l.Service is not null).ToArray();
+        return new Content(Title(minutes), hidden ? "Занято" : e.Subject, $"{date}{start:HH:mm} — {endDate}{end:HH:mm}",
+            !hidden && (privacy == null ? !string.IsNullOrWhiteSpace(e.JoinUrl) : links.Length > 0),
+            !masked && e.StartUtc > now && !hasStart && !e.Reminders.Contains(0),
+            !masked && now.AddMinutes(5) < e.EndUtc,
+            links.Length switch
+            {
+                0 => "Подключиться",
+                1 => "Подключиться · " + links[0].Service,
+                _ => "Выбрать ссылку…",
+            },
+            links.Length == 1 ? links[0].Domain : null, hidden ? null : e.Revision,
+            links.Length == 1 ? links[0].Url : null);
     }
 
     public static int Minutes(CalEvent e, DateTime due) =>
@@ -54,16 +72,17 @@ public static class MeetingAlert
         return minutes % 60 == 0 ? $"{minutes / 60} ч" : $"{minutes / 60} ч {minutes % 60} мин";
     }
 
-    public static string Xml(CalEvent e, int minutes, DateTime now, bool hasStart)
+    public static string Xml(CalEvent e, int minutes, DateTime now, bool hasStart,
+        PresentationSettings? privacy = null)
     {
         // Ответов на приглашение здесь нет намеренно. Уведомление приходит к
         // началу встречи, когда отвечать уже поздно, а «Отклонить» рядом с
         // «Подключиться» — это одно неверное нажатие до того, как Exchange
         // уберёт встречу из календаря. Отвечают в окне, там есть подтверждение.
-        var content = Describe(e, minutes, now, hasStart);
+        var content = Describe(e, minutes, now, hasStart, privacy);
         var actions = new StringBuilder();
         if (content.CanJoin)
-            actions.Append("""<action content="Подключиться" arguments="join" activationType="foreground"/>""");
+            actions.Append($"""<action content="{Escape(content.JoinLabel)}" arguments="join" activationType="foreground"/>""");
 
         if (content.CanRemind)
             actions.Append("""<action content="Напомнить в начале" arguments="start" activationType="foreground"/>""");
@@ -78,7 +97,7 @@ public static class MeetingAlert
               <visual><binding template="ToastGeneric">
                 <text>{content.Heading}</text>
                 <text>{Escape(content.Subject)}</text>
-                <text placement="attribution">{content.When}</text>
+                <text placement="attribution">{Escape(content.TimeAndDomain)}</text>
               </binding></visual>
               <actions>{actions}</actions>
             </toast>

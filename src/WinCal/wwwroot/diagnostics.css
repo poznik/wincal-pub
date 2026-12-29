@@ -1,0 +1,65 @@
+/* Выбор диагностики доступен и в режиме без названий календарей. */
+#open-sync {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin: 4px 10px 6px;
+  padding: 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--subtle);
+  border: none;
+  border-radius: 8px;
+  background: none;
+}
+#open-sync::before {
+  content: '';
+  width: 15px;
+  height: 15px;
+  background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M3 9a7 7 0 0 1 12-4l2 2m0-4v4h-4M17 11a7 7 0 0 1-12 4l-2-2m0 4v-4h4'/%3E%3C/svg%3E") center/contain no-repeat;
+}
+#open-sync::after { content: '›'; margin-left: auto; font-size: 17px; line-height: 1; }
+#open-sync.sync-issue, #open-sync.sync-wait { color: var(--notice-fg); background: var(--notice-bg); }
+#open-sync:hover:enabled, #open-sync[aria-pressed=true] { color: var(--action); background: var(--hover); }
+#open-sync:disabled, .sync-controls button:disabled { opacity: .6; }
+.sync-controls, .sync-source { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+.sync-controls button { background: var(--panel); font-size: 13px; }
+.sync-source { font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.sync-freshness { color: var(--action); font-weight: 500; }
+.sync-freshness.delayed, .sync-pause, .sync-error { color: var(--notice-fg); }
+.sync-error { font-size: 12px; }
+.sync-times {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 5px;
+  margin: 0;
+  color: var(--subtle);
+  font-size: 12px;
+}
+.sync-times dd { margin: 0; color: var(--text); text-align: right; }
+.sync-times .sync-range { grid-column: 1 / -1; color: var(--subtle); text-align: left; }
+.sync-calendars { padding: 0; margin: 0; list-style: none; }
+.sync-calendars li {
+  display: grid;
+  gap: 2px;
+  padding-top: 9px;
+  border-top: 1px solid var(--panel-line);
+  overflow-wrap: anywhere;
+}
+.sync-calendars li + li { margin-top: 9px; }
+.sync-calendars li div { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 3px 6px; }
+.sync-calendars strong { font-weight: 600; }
+.sync-spinner {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 2px solid var(--action);
+  border-top-color: transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sync-spinner { animation: sync-turn 1s linear infinite; }
+}
+@keyframes sync-turn { to { transform: rotate(1turn); } }

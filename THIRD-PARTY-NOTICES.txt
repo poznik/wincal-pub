@@ -59,7 +59,7 @@ SOFTWARE.
 
 ----------------------------------------------------------------
 
-Microsoft .NET, Windows Desktop Runtime, Microsoft.Data.Sqlite and System.Security.Cryptography libraries
+Microsoft .NET, Windows Desktop Runtime and System.Security.Cryptography libraries
 
 The MIT License (MIT)
 
@@ -207,14 +207,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ----------------------------------------------------------------
 
-SQLite is Public Domain
-
-https://sqlite.org/copyright.html
-
-----------------------------------------------------------------
-
 Noda Time 3.2.2 (Jon Skeet and contributors, https://nodatime.org/)
-SQLitePCLRaw 3.0.5 (Copyright 2014-2026 SourceGear, LLC)
 
 Apache License
                            Version 2.0, January 2004

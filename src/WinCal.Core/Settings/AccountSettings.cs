@@ -7,8 +7,7 @@ namespace WinCal.Core.Settings;
 
 /// <summary>
 /// Доступы к календарям. Основное хранилище — зашифрованный DPAPI файл;
-/// .env остаётся запасным путём для отладки и для первого переезда на
-/// защищённое хранение.
+/// .env доступен только в отладочной сборке.
 /// </summary>
 public static class AccountSettings
 {
@@ -25,7 +24,7 @@ public static class AccountSettings
     public static Accounts Load()
     {
         // Сохранённые доступы важнее: .env может остаться от отладки
-        if (CredentialStore.Load() is { } saved && (saved.Exchange is not null || saved.ICloud is not null))
+        if (CredentialStore.Load() is { } saved)
             return saved;
 
         var (exchange, icloud) = LoadFromEnv();
@@ -45,7 +44,6 @@ public static class AccountSettings
                 Email = Get(env, "EWS_EMAIL") ?? "",
                 UserName = Get(env, "EWS_USERNAME") ?? "",
                 Password = Get(env, "EWS_PASSWORD") ?? "",
-                VerifySsl = Get(env, "EWS_VERIFY_SSL") != "false",
             };
         }
 
@@ -69,12 +67,14 @@ public static class AccountSettings
     /// </summary>
     private static string? FindEnvFile()
     {
+#if DEBUG
         var dir = new DirectoryInfo(AppContext.BaseDirectory);
         for (var i = 0; i < 8 && dir is not null; i++, dir = dir.Parent)
         {
             var candidate = Path.Combine(dir.FullName, ".env");
             if (File.Exists(candidate)) return candidate;
         }
+#endif
         return null;
     }
 

@@ -42,7 +42,8 @@ public sealed class LocalReminders
     // Ждём снимка именно с этой встречей. После переноса, удаления или отказа
     // старое напоминание не должно сработать даже после перезапуска.
     public IReadOnlyList<(CalEvent Event, Request Reminder)> TakeDue(
-        IReadOnlyList<CalEvent> events, DateTime now, TimeSpan freshness)
+        IReadOnlyList<CalEvent> events, DateTime now, TimeSpan freshness,
+        Func<CalEvent, Request, bool>? deliver = null)
     {
         if (!_items.Any(r => r.DueUtc <= now)) return [];
         var due = new List<(CalEvent, Request)>();
@@ -54,7 +55,10 @@ public sealed class LocalReminders
             var e = events.FirstOrDefault(x => x.Key == r.Key);
             if (e is null) { keep.Add(r); continue; }
             if (!e.AllDay && e.MyResponse != ResponseKind.Declined && e.EndUtc > now)
-                due.Add((e, r));
+            {
+                if (deliver != null && !deliver(e, r)) keep.Add(r);
+                else due.Add((e, r));
+            }
         }
         if (keep.Count != _items.Count && !Store(keep)) _items = keep;
         return due;

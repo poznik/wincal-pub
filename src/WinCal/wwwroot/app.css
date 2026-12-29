@@ -462,6 +462,8 @@ body.dark .ev.deleting { color: #ffb3a8; }
 /* ══ Год ═══════════════════════════════════════════════════════════════ */
 /* День и год делят одну колонку — показывается ровно один из них */
 .year { display: none; flex: 1; min-height: 0; flex-direction: column; }
+body.week-view .main { grid-column: 2 / 4; }
+body.week-view .inspector, body.week-view #toggle-inspector { display: none; }
 body.year-view .year { display: flex; }
 body.year-view .day-head,
 body.year-view .allday,
@@ -560,6 +562,10 @@ body.dark .settings-nav button.on { background: rgba(255, 255, 255, .12); }
 .dialog-ok { margin-top: 10px; font-size: 12.5px; color: #1a7f37; }
 .dialog .when { font-size: 13px; color: var(--text-2); margin-bottom: 14px; }
 .dialog label { display: block; font-size: 12px; color: var(--text-2); margin: 10px 0 4px; }
+#delete-scope { border: 0; padding: 0; margin: 0; font-size: 13px; }
+.dialog .next-day, #delete-scope label { display: flex; align-items: center; gap: 7px; font-size: 13px; }
+.dialog #new-next-day, #delete-scope input { width: 15px; height: 15px; margin: 0; accent-color: var(--primary-bg); }
+#new-overlay .dialog, #delete-overlay .dialog { max-height: calc(100vh - 24px); overflow: auto; overflow-wrap: anywhere; }
 .dialog input, .dialog select {
   width: 100%; padding: 7px 9px; font: inherit; font-size: 13.5px;
   color: var(--text); background: var(--card);
@@ -578,8 +584,11 @@ body.dark .settings-nav button.on { background: rgba(255, 255, 255, .12); }
 body.dark .calendar-list { color-scheme: dark; --hover: rgba(255, 255, 255, .08); }
 .calendar-list small { font-size: 12px; color: var(--subtle); }
 .calendar-list .dialog-note { padding: 8px; margin: 0; }
-#monitor-calendars label { grid-template-columns: 16px 11px 1fr auto; }
-#monitor-calendars input { width: 16px; height: 16px; accent-color: var(--primary-bg); }
+#monitor-calendars label, #notification-calendars label { grid-template-columns: 16px 11px 1fr auto; }
+#monitor-calendars input, #notification-calendars input { width: 16px; height: 16px; accent-color: var(--primary-bg); }
+#notification-calendar-title { margin-top: 14px; font-size: 12px; color: var(--subtle); }
+#notification-calendars { margin-top: 5px; max-height: clamp(130px, 22vh, 240px); }
+#notification-calendars label { padding-block: 6px; }
 #calendar-order li { grid-template-columns: 11px 1fr auto auto; padding: 4px 6px 4px 8px; }
 #calendar-order button {
   width: 30px; height: 28px; border: 0; border-radius: 6px;
@@ -594,7 +603,9 @@ body.dark .calendar-list { color-scheme: dark; --hover: rgba(255, 255, 255, .08)
   border: 0; border-radius: 8px; padding: 8px 15px; color: white;
   background: var(--primary-bg); font: inherit; font-weight: 500;
 }
-#notification-preview:hover { filter: brightness(.94); }
+#notification-preview:enabled:hover { filter: brightness(.94); }
+#notification-preview:disabled { opacity: .5; }
+#notification-monitor-note { color: var(--notice-fg); }
 
 /* Выбор календаря. Нативный select не умеет цветных меток, поэтому свой:
    кубик цвета календаря плюс подпись вида «Exchange/Calendar». */
@@ -794,8 +805,6 @@ body.dark .context-menu button.accent { color: #6cb6ff; }
 .plan-past summary { padding: 10px 4px; color: var(--subtle); }
 .card { background: var(--card); border-radius: 11px; padding: 12px 14px; margin-bottom: 9px; }
 
-.link { color: #0b6bcb; text-decoration: none; font-size: 13px; word-break: break-all; }
-
 .field-label { font-size: 11.5px; font-weight: 600; color: var(--text-2); margin-bottom: 3px; }
 .field-text { font-size: 13px; line-height: 1.45; white-space: pre-line; word-break: break-word; }
 /* Описание бывает длинным — ограничиваем высоту и прокручиваем внутри */
@@ -929,7 +938,6 @@ body.dark .status-bar, body.dark .edit-bar { background: rgba(255, 255, 255, .04
 body.dark .edit-form input { color-scheme: dark; }
 body.dark .edit-error { color: #ff6b5e; }
 body.dark .day-weekday { color: #b8b8bd; }
-body.dark .link { color: #6cb6ff; }
 body.dark .ev.accepted:not(.selected) { background: color-mix(in srgb, var(--c) 28%, var(--grid-bg)); }
 body.dark .ev.tentative:not(.selected) {
   background: repeating-linear-gradient(45deg,

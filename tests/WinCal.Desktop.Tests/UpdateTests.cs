@@ -109,19 +109,34 @@ public class UpdateTests
             Directory.CreateDirectory(Path.GetDirectoryName(web)!);
             File.WriteAllText(exe, "old");
             File.WriteAllText(web, "old");
+            var license = Path.Combine(app, "LICENSE");
+            var icon = Path.Combine(app, "app.ico");
+            var extra = Path.Combine(app, "wwwroot", "new.js");
+            File.WriteAllText(license, "old");
+            Directory.CreateDirectory(Path.Combine(backup, "wwwroot"));
+            File.WriteAllText(Path.Combine(backup, "wwwroot", "stale.js"), "stale");
+            File.WriteAllText(Path.Combine(backup, "app.ico"), "stale");
             File.WriteAllText(Path.Combine(app, "settings.json"), "local");
             UpdateInstaller.CopyApplication(app, backup);
             Assert.False(File.Exists(Path.Combine(backup, "settings.json")));
+            Assert.False(File.Exists(Path.Combine(backup, "wwwroot", "stale.js")));
+            Assert.False(File.Exists(Path.Combine(backup, "app.ico")));
             bool updated = UpdateInstaller.InstallOrRestore(app, backup, () =>
             {
                 File.WriteAllText(exe, "new");
                 File.WriteAllText(web, "new");
+                File.WriteAllText(license, "new");
+                File.WriteAllText(extra, "new");
+                File.WriteAllText(icon, "new");
                 return setup;
             }, _ => starts);
             Assert.Equal(setup && starts, updated);
             Assert.Equal(updated ? "new" : "old", File.ReadAllText(exe));
             Assert.Equal(updated ? "new" : "old", File.ReadAllText(web));
             Assert.Equal("local", File.ReadAllText(Path.Combine(app, "settings.json")));
+            Assert.Equal(updated ? "new" : "old", File.ReadAllText(license));
+            Assert.Equal(updated, File.Exists(icon));
+            Assert.Equal(updated, File.Exists(extra));
         }
         finally { dir.Delete(true); }
     }

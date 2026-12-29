@@ -40,6 +40,28 @@ public class SnapshotMergeTests
     }
 
     [Fact]
+    public void Перенос_с_дальней_даты_не_оставляет_копию_и_не_удаляет_соседние_повторы()
+    {
+        var before = Snapshot([Event("1", Now.AddDays(10)), Event("2", Now.AddDays(10)) with { Recurring = true }]);
+        var after = Snapshot([Event("1", Now), Event("2", Now) with { Recurring = true }]);
+
+        var merged = SnapshotMerge.Apply(before, after, Now.AddDays(-1), Now.AddDays(2));
+        Assert.Equal(Now, Assert.Single(merged.Events, e => e.ExternalId == "1").StartUtc);
+        Assert.Equal(2, merged.Events.Count(e => e.ExternalId == "2"));
+    }
+
+    [Fact]
+    public void Повтор_на_границе_не_дублируется_при_повторном_ответе()
+    {
+        var occurrence = Event("ряд", Now.AddMinutes(-30)) with { Recurring = true };
+        var previous = Snapshot([occurrence]);
+        var fresh = Snapshot([occurrence with { Subject = "После правки" }]);
+        for (var i = 0; i < 5; i++)
+            previous = SnapshotMerge.Apply(previous, fresh, Now, Now.AddDays(2));
+        Assert.Equal("После правки", Assert.Single(previous.Events).Subject);
+    }
+
+    [Fact]
     public void События_внутри_окна_заменяются_свежими()
     {
         var full = Snapshot([

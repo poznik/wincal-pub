@@ -35,17 +35,38 @@ internal static class AccountsDialog
     /// <summary>Собрать доступы из формы, подставив прежние пароли там, где поле пустое.</summary>
     public static Accounts FromUi(JsonElement payload, Accounts current)
     {
-        var exchange = payload.TryGetProperty("exchange", out var ex) ? ex : default;
-        var icloud = payload.TryGetProperty("icloud", out var ic) ? ic : default;
+        if (payload.ValueKind != JsonValueKind.Object ||
+            !payload.TryGetProperty("exchange", out var exchange) || exchange.ValueKind != JsonValueKind.Object ||
+            !payload.TryGetProperty("icloud", out var icloud) || icloud.ValueKind != JsonValueKind.Object ||
+            !exchange.TryGetProperty("userName", out var login) || login.ValueKind != JsonValueKind.String ||
+            !icloud.TryGetProperty("userName", out var appleId) || appleId.ValueKind != JsonValueKind.String)
+            throw new InvalidOperationException("Проверь поля обоих источников.");
 
         var server = Text(exchange, "server");
         var user = Text(exchange, "userName");
-        var password = Text(exchange, "password");
-        if (password.Length == 0) password = current.Exchange?.Password ?? "";
+        var password = Secret(exchange, "password");
+        if (server.Length != 0 || user.Length != 0 || password.Length != 0)
+        {
+            if (user.Length == 0 || !Uri.TryCreate($"https://{server}/", UriKind.Absolute, out var address)
+                || !string.Equals(address.Authority, server, StringComparison.OrdinalIgnoreCase)
+                   && !string.Equals(address.Host + ":" + address.Port, server, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Укажи сервер Exchange без схемы и логин.");
+            if (password.Length == 0 && current.Exchange is { } saved &&
+                Same(server, saved.Server) && Same(user, saved.UserName))
+                password = saved.Password;
+            if (password.Length == 0)
+                throw new InvalidOperationException("Введи пароль для выбранного сервера и логина Exchange.");
+        }
 
         var appleUser = Text(icloud, "userName");
-        var applePassword = Text(icloud, "appPassword");
-        if (applePassword.Length == 0) applePassword = current.ICloud?.AppPassword ?? "";
+        var applePassword = Secret(icloud, "appPassword");
+        if (appleUser.Length == 0 && applePassword.Length != 0)
+            throw new InvalidOperationException("Введи Apple ID.");
+        if (applePassword.Length == 0 && current.ICloud is { } apple && Same(appleUser, apple.UserName)
+            && Same(apple.RootUrl.TrimEnd('/'), "https://caldav.icloud.com"))
+            applePassword = apple.AppPassword;
+        if (appleUser.Length != 0 && applePassword.Length == 0)
+            throw new InvalidOperationException("Введи пароль приложения для выбранного Apple ID.");
 
         return new Accounts(
             Exchange: server.Length > 0 && user.Length > 0
@@ -108,8 +129,31 @@ internal static class AccountsDialog
             : (false, string.Join("; ", problems));
     }
 
-    private static string Text(JsonElement element, string name) =>
+    // У разных пользователей могут совпадать локальные имена календарей.
+    // Смена пароля без смены аккаунта не меняет выбор.
+    internal static UiSettings ForAccounts(UiSettings settings, Accounts old, Accounts next)
+    {
+        var exchange = !Same(old.Exchange?.UserName, next.Exchange?.UserName) ||
+                       !Same(old.Exchange?.Server, next.Exchange?.Server) ||
+                       !Same(old.Exchange?.Email, next.Exchange?.Email);
+        var cloud = !Same(old.ICloud?.UserName, next.ICloud?.UserName) ||
+                    !Same(old.ICloud?.RootUrl, next.ICloud?.RootUrl);
+        if (!exchange && !cloud) return settings;
+        return settings with
+        {
+            TimeSearch = settings.TimeSearch?.ForNewAccounts(),
+            MutedCalendarIds = (settings.MutedCalendarIds ?? []).Where(id => !string.IsNullOrEmpty(id) &&
+                !(exchange && id.StartsWith("exchange:", StringComparison.Ordinal)) &&
+                !(cloud && id.StartsWith("icloud:", StringComparison.Ordinal))).ToArray()
+        };
+    }
+
+    private static bool Same(string? a, string? b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+
+    private static string Text(JsonElement element, string name) => Secret(element, name).Trim();
+
+    private static string Secret(JsonElement element, string name) =>
         element.ValueKind == JsonValueKind.Object && element.TryGetProperty(name, out var value)
-            ? value.GetString()?.Trim() ?? ""
+            ? value.GetString() ?? ""
             : "";
 }

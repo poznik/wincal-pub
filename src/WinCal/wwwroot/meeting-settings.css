@@ -1,0 +1,13 @@
+#meeting-domains {
+  display: block; width: 100%; padding: 8px 10px; min-height: 60px; max-height: 130px; resize: vertical;
+  font: inherit; line-height: 1.45; color: var(--text); background: var(--card);
+  border: 1px solid var(--panel-line); border-radius: 7px;
+}
+#meeting-domains:focus { outline: 2px solid #2b9cf5; outline-offset: -1px; }
+#meeting-settings .dialog-buttons { margin-top: 12px; align-items: center; }
+#save-domains { flex: none; }
+#meeting-result { margin: 0 auto 0 0; overflow-wrap: anywhere; }
+#meeting-settings .meeting-key { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 10px 0; }
+#meeting-settings kbd { font: inherit; font-size: 12px; margin-left: auto; padding: 3px 6px;
+  color: var(--subtle); border-radius: 5px; background: var(--hover); border: 1px solid var(--panel-line); }
+#meeting-settings kbd.unavailable { color: var(--notice-fg); background: var(--notice-bg); }

@@ -165,6 +165,71 @@ public class ICloudParsingTests
         Assert.Empty(events);
     }
 
+    [Fact]
+    public void Плавающее_время_и_длительность_считаются_местными()
+    {
+        var ics = Ics("""
+            BEGIN:VEVENT
+            UID:floating
+            DTSTART:20260729T090000
+            DURATION:PT45M
+            RRULE:FREQ=DAILY;COUNT=3
+            SUMMARY:Завтрак
+            END:VEVENT
+            """);
+        var local = new DateTime(2026, 7, 30, 9, 0, 0, DateTimeKind.Local);
+        var at = local.ToUniversalTime();
+        var e = Assert.Single(ICloudSource.Parse(ics, "cal", at.AddMinutes(15), at.AddMinutes(30), null));
+        Assert.Equal(local, e.StartUtc.ToLocalTime());
+        Assert.Equal(local.AddMinutes(45), e.EndUtc.ToLocalTime());
+        Assert.Empty(ICloudSource.Parse(ics, "cal", at.AddMinutes(-60), at, null));
+    }
+
+    [Fact]
+    public void Повторные_узкие_опросы_целодневного_ряда_не_создают_дубли()
+    {
+        var ics = Ics("""
+            BEGIN:VEVENT
+            UID:daily
+            DTSTART;VALUE=DATE:20260727
+            DTEND;VALUE=DATE:20260728
+            RRULE:FREQ=DAILY;COUNT=5
+            SUMMARY:Отпуск
+            END:VEVENT
+            """);
+        var start = new DateTime(2026, 7, 27, 0, 0, 0, DateTimeKind.Local);
+        var all = ICloudSource.Parse(ics, "cal", From, To, null).ToList();
+        var snap = new Sync.CalendarSnapshot([], all, From, []);
+        var left = start.AddDays(1).AddMinutes(5).ToUniversalTime();
+        var right = start.AddDays(3).ToUniversalTime();
+        for (var i = 0; i < 5; i++)
+        {
+            var near = ICloudSource.Parse(ics, "cal", left, right, null).ToList();
+            Assert.Equal([28, 29], near.Select(e => e.StartUtc.ToLocalTime().Day));
+            snap = Sync.SnapshotMerge.Apply(snap, new Sync.CalendarSnapshot([], near, From, []), left, right);
+            Assert.Equal([27, 28, 29, 30, 31], snap.Events.Select(e => e.StartUtc.ToLocalTime().Day));
+        }
+    }
+
+    [Fact]
+    public void Чрезмерный_ряд_прерывается_с_ошибкой_и_может_быть_отменён()
+    {
+        var ics = Ics("""
+            BEGIN:VEVENT
+            UID:many
+            DTSTART:20260721T090000Z
+            DURATION:PT1M
+            RRULE:FREQ=MINUTELY
+            END:VEVENT
+            """);
+        using var stop = new CancellationTokenSource();
+        using var it = ICloudSource.Parse(ics, "cal", From, To, null, stop.Token).GetEnumerator();
+        Assert.True(it.MoveNext());
+        stop.Cancel();
+        Assert.Throws<OperationCanceledException>(() => it.MoveNext());
+        Assert.Throws<InvalidDataException>(() => ICloudSource.Parse(ics, "cal", From, To, null).ToList());
+    }
+
     [Theory]
     [InlineData("#FF9500FF", "#FF9500")]   // iCloud отдаёт цвет с альфой
     [InlineData("#4724AB", "#4724AB")]

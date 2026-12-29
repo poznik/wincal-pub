@@ -10,6 +10,11 @@ namespace WinCal;
 /// </summary>
 internal static partial class NativeWindowStyle
 {
+    // WindowPlacement создаёт HWND до Show. В SourceInitialized визуальное
+    // дерево ещё не подключено и PresentationSource.FromVisual возвращает null.
+    public static HwndSource? Source(Window window) =>
+        HwndSource.FromHwnd(new WindowInteropHelper(window).Handle);
+
     private const int DWMWA_USE_IMMERSIVE_DARK_MODE = 20;
     private const int DWMWA_WINDOW_CORNER_PREFERENCE = 33;
     private const int DWMWA_SYSTEMBACKDROP_TYPE = 38;

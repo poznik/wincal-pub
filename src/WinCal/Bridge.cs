@@ -10,6 +10,11 @@ namespace WinCal;
 /// </summary>
 internal static class Bridge
 {
+    public const string AppHost = "wincal.local";
+    public const string StartUrl = $"https://{AppHost}/index.html";
+
+    public static bool IsAppPage(string source) => source == StartUrl;
+
     public static readonly JsonSerializerOptions Json = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -26,7 +31,9 @@ internal static class Bridge
     {
         try
         {
-            return JsonSerializer.Deserialize<Incoming>(json, Json);
+            var message = JsonSerializer.Deserialize<Incoming>(json, Json);
+            return message?.Type is { Length: > 0 and <= 48 } type && type.All(char.IsAsciiLetter)
+                ? message : null;
         }
         catch (JsonException)
         {

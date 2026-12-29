@@ -11,6 +11,32 @@ namespace WinCal.Desktop.Tests;
 public class WindowPlacementTests
 {
     [Fact]
+    public void Обработчики_клавиш_получают_окно_при_раннем_создании_дескриптора()
+    {
+        Exception? error = null;
+        var thread = new Thread(() =>
+        {
+            var window = new Window { ShowInTaskbar = false, ShowActivated = false };
+            try
+            {
+                HwndSource? source = null;
+                window.SourceInitialized += (_, _) => source = NativeWindowStyle.Source(window);
+                // Как в WindowPlacement.Attach, до Show и присоединения визуального дерева.
+                var handle = new WindowInteropHelper(window).EnsureHandle();
+                Assert.NotNull(source);
+                Assert.Equal(handle, source.Handle);
+                Assert.False(window.IsVisible);
+            }
+            catch (Exception ex) { error = ex; }
+            finally { window.Close(); }
+        });
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        thread.Join();
+        if (error != null) ExceptionDispatchInfo.Capture(error).Throw();
+    }
+
+    [Fact]
     public void Реальное_окно_возвращается_на_сохранённый_экран_до_показа()
     {
         Exception? error = null;

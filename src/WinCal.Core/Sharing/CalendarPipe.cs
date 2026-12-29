@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using WinCal.Core.Diagnostics;
 using WinCal.Core.Model;
+using WinCal.Core.Settings;
 using WinCal.Core.Sync;
 
 namespace WinCal.Core.Sharing;
@@ -15,7 +16,23 @@ namespace WinCal.Core.Sharing;
 public sealed record CalendarView(
     CalendarSnapshot Snapshot,
     IReadOnlyList<CalendarSource> Sources,
-    IReadOnlyList<string> Me);
+    IReadOnlyList<string> Me)
+{
+    public PresentationSettings Presentation { get; init; } = new();
+    public bool Maximum => Presentation is { ProtectPipe: true, Mode: PresentationSettings.Maximum };
+    public bool Hidden(CalEvent item) => item.Private || Presentation.ProtectPipe && Presentation.Masks(item);
+    public string? Link(CalEvent item)
+    {
+        if (Hidden(item)) return null;
+        if (Presentation.MeetingDomains.Length == 0 || item.LinkSources.Count == 0) return item.JoinUrl;
+        return MeetingLinks.Resolve(item, Presentation.MeetingDomains).FirstOrDefault(l => l.Service != null)?.Url;
+    }
+    public string CalendarId(string id) => Maximum ? "busy" : Presentation.ProtectPipe && Presentation.Active &&
+        Snapshot.Calendars.Any(c => c.Id == id && Presentation.Masks(c)) ? Opaque(id) : id;
+
+    internal static string Opaque(string key) => "private-" + Convert.ToHexString(
+        System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(key)));
+}
 
 /// <summary>
 /// Отдаёт уже загруженные встречи другим программам этого же пользователя на
@@ -167,17 +184,17 @@ public sealed class CalendarPipe : IDisposable
         var monday = now.Date.AddDays(-(((int)now.DayOfWeek + 6) % 7));
         var week = view.Snapshot.Events
             .Where(e => e.StartUtc.ToLocalTime() is var start && start >= monday && start < monday.AddDays(7))
-            .GroupBy(e => e.CalendarId)
+            .GroupBy(e => view.CalendarId(e.CalendarId))
             .ToDictionary(g => g.Key, g => g.Count());
         var read = view.Snapshot.LastSuccessUtc;
         return JsonSerializer.Serialize(new
         {
-            calendars = view.Snapshot.Calendars.Select(c => new
+            calendars = view.Snapshot.Calendars.Take(view.Maximum ? 1 : int.MaxValue).Select(c => new
             {
-                id = c.Id,
-                name = c.Name,
-                group = c.Group,
-                week = week.GetValueOrDefault(c.Id),
+                id = view.CalendarId(c.Id),
+                name = view.Presentation.ProtectPipe && view.Presentation.Masks(c) ? "Занято" : c.Name,
+                group = view.Maximum ? "Календари" : c.Group,
+                week = week.GetValueOrDefault(view.CalendarId(c.Id)),
             }),
             updated = read.IsEmpty ? (long?)null : Ms(read.Values.Max()),
             missing = Missing(view),
@@ -192,16 +209,16 @@ public sealed class CalendarPipe : IDisposable
         {
             events = events.Select(e => new
             {
-                key = e.Key,
-                calendar = e.CalendarId,
-                title = e.Subject,
+                key = view.Hidden(e) ? CalendarView.Opaque(e.Key) : e.Key,
+                calendar = view.CalendarId(e.CalendarId),
+                title = view.Hidden(e) ? "Занято" : e.Subject,
                 start = Ms(e.StartUtc),
                 end = Ms(e.EndUtc),
-                people = People(e, view.Me),
-                link = e.JoinUrl,
+                people = view.Hidden(e) ? [] : People(e, view.Me),
+                link = view.Link(e),
                 allDay = e.AllDay,
-                free = e.Free,
-                response = e.MyResponse.ToString().ToLowerInvariant(),
+                free = view.Hidden(e) ? !e.BlocksTime : e.Free,
+                response = view.Hidden(e) ? "none" : e.MyResponse.ToString().ToLowerInvariant(),
             }),
             missing = Missing(view),
         });
@@ -209,10 +226,12 @@ public sealed class CalendarPipe : IDisposable
 
     /// <summary>Источники, от которых с запуска не пришло ничего: их встреч в ответе нет.</summary>
     private static IEnumerable<string> Missing(CalendarView view) =>
-        view.Sources.Where(s => !view.Snapshot.LastSuccessUtc.ContainsKey(s)).Select(s => s.ToString());
+        view.Sources.Where(s => !view.Snapshot.LastSuccessUtc.ContainsKey(s))
+            .Select(s => view.Maximum ? "Календари" : s.ToString()).Distinct();
 
     private static IEnumerable<object> People(CalEvent e, IReadOnlyList<string> me)
     {
+        if (e.Private) yield break;
         bool Mine(Attendee a) =>
             (a.Organizer && e.MyResponse == ResponseKind.Organizer)
             || (a.Email is { } email && me.Contains(email, StringComparer.OrdinalIgnoreCase));

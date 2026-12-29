@@ -67,6 +67,10 @@ public sealed record EventEdit
         Subject is null && !TimeChanged && Body is null && Attendees is null && Reminders is null;
 }
 
+/// <summary>Права, о которых сервер сообщил для папки календаря.
+/// Для отдельного события могут действовать дополнительные ограничения.</summary>
+public sealed record CalendarPermissions(bool CanCreate, bool CanEdit, bool CanDelete);
+
 public sealed record CalendarInfo
 {
     public required string Id { get; init; }
@@ -78,9 +82,13 @@ public sealed record CalendarInfo
 
     /// <summary>Можно ли создавать события в этом календаре.</summary>
     public bool CanCreate { get; init; } = true;
+    public bool CanEdit { get; init; } = true;
+    public bool CanDelete { get; init; } = true;
 
-    /// <summary>Заголовок группы в сайдбаре: «iCloud» или «Exchange».</summary>
-    public string Group => Source == CalendarSource.ICloud ? "iCloud" : "Exchange";
+    /// <summary>Для диагностики. Отсутствие сведений о правах не означает запрет.</summary>
+    public CalendarPermissions? EffectiveRights { get; init; }
+
+    public string Group => Source.DisplayName();
 }
 
 public sealed record CalEvent
@@ -100,6 +108,15 @@ public sealed record CalEvent
     public required string CalendarId { get; init; }
     public required string ExternalId { get; init; }
 
+    /// <summary>iCalendar UID общей встречи или ряда. Не заменяет ID для записи.</summary>
+    public string? SeriesUid { get; init; }
+
+    /// <summary>Исходное время вхождения ряда, даже если его перенесли.</summary>
+    public DateTime? OriginalStartUtc { get; init; }
+
+    /// <summary>Версия при открытии формы. Для Exchange — ChangeKey, для CalDAV — ETag.</summary>
+    public string? Revision { get; init; }
+
     /// <summary>
     /// Адрес ресурса у источника. Для iCloud это путь к .ics — имя файла
     /// назначает сервер, и вывести его из UID нельзя. Для Exchange не нужен.
@@ -114,13 +131,24 @@ public sealed record CalEvent
     public bool BlocksTime => !Free && MyResponse != ResponseKind.Declined;
 
     public bool ConflictsWith(CalEvent other) =>
-        other.BlocksTime && other.StartUtc < EndUtc && other.EndUtc > StartUtc && other.Key != Key;
+        other.BlocksTime && other.StartUtc < EndUtc && other.EndUtc > StartUtc &&
+        (other.StartUtc != StartUtc || other.ExternalId != ExternalId ||
+         other.Source != Source || other.CalendarId != CalendarId);
 
     public string? Location { get; init; }
+    /// <summary>Все веб-ссылки из исходных полей, включая текст за пределами превью.</summary>
+    public IReadOnlyList<string> LinkSources { get; init; } = [];
+    /// <summary>Первая конференция штатного сервиса. Остальные варианты выбирает MeetingLinks.Resolve.</summary>
     public string? JoinUrl { get; init; }
     public string? Body { get; init; }
 
+    // Только для локального поиска. Не расширяем превью в окне и список
+    // контактов, который доступен через CalendarPipe другим программам.
+    internal string? SearchBody { get; init; }
+    internal SearchPeople? SearchPeople { get; init; }
+
     public string? OrganizerName { get; init; }
+    public string? OrganizerEmail { get; init; }
     public IReadOnlyList<Attendee> Attendees { get; init; } = [];
     public ResponseKind MyResponse { get; init; } = ResponseKind.None;
 
@@ -154,6 +182,10 @@ public sealed record CalEvent
     /// </summary>
     public bool Scheduled { get; init; }
 
+    private bool WritableICloudResource => Source == CalendarSource.ICloud && ResourceUrl is not null && !Scheduled;
+
+    public bool CanDelete => ExternalId.Length > 0 && (Source == CalendarSource.Exchange || WritableICloudResource);
+
     /// <summary>
     /// Править можно только своё. Чужая встреча в Exchange — копия: правка
     /// осталась бы у себя и затёрлась следующим обновлением от организатора.
@@ -165,7 +197,7 @@ public sealed record CalEvent
         {
             CalendarSource.Exchange => MyResponse is not (ResponseKind.Accepted or ResponseKind.Tentative
                                                           or ResponseKind.Declined or ResponseKind.NoResponse),
-            _ => ResourceUrl is not null && !Scheduled,
+            _ => WritableICloudResource,
         };
 
     /// <summary>
@@ -176,12 +208,7 @@ public sealed record CalEvent
     /// весь день уведомлений нет, и напоминание там ничего бы не значило.
     /// </summary>
     public bool CanSetReminders =>
-        !AllDay && ExternalId.Length > 0 && Source switch
-        {
-            CalendarSource.Exchange => true,
-            _ => ResourceUrl is not null && !Scheduled,
-        };
+        !AllDay && ExternalId.Length > 0 && (Source == CalendarSource.Exchange || WritableICloudResource);
 
-    /// <summary>Несколько напоминаний бывает только в iCloud.</summary>
     public bool MultipleReminders => Source == CalendarSource.ICloud;
 }

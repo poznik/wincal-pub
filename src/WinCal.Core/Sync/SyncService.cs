@@ -28,41 +28,123 @@ public sealed class SyncService : IDisposable
     /// <summary>Как часто перечитывается всё окно целиком.</summary>
     private static readonly TimeSpan FullInterval = TimeSpan.FromMinutes(15);
 
-    private DateTime _lastFullUtc = DateTime.MinValue;
+    // Отдельная очередь на источник. Зависший iCloud не откладывает следующее
+    // чтение Exchange, а ручное обновление не обгоняет более ранний запрос.
+    private sealed class Reader(ICalendarSource source)
+    {
+        public ICalendarSource Source { get; } = source;
+        public SemaphoreSlim Poll { get; } = new(1, 1);
+        public long ResumePollingAtTick;
+        public long NextPoll;
+        public Action<TimeSpan>? OnPause;
+        public DateTime? LastAttemptUtc;
+        public SyncAttempt? Current;
+        public bool Attempted;
+        public DateTime? LastFull;
+    }
 
     private static readonly CalendarSnapshot Empty = new([], [], DateTime.MinValue, []);
-
-    private readonly CalendarService _calendars;
-    private readonly SemaphoreSlim _poll = new(1, 1);
-    private long _resumePollingAtTick;
+    private readonly Reader[] _readers;
+    private readonly Lock _publish = new();
+    private readonly Lock _summaryLock = new();
+    private CalendarSnapshot? _summarySnapshot;
+    private DateOnly _summaryDay;
+    private IReadOnlyList<SourceStatus>? _summary;
     private readonly CancellationTokenSource _stop = new();
+    private readonly CancellationToken _token;
+    private volatile CalendarSnapshot? _latest;
     private Task? _loop;
 
-    public SyncService(CalendarService calendars) => _calendars = calendars;
+    public SyncService(CalendarService calendars)
+    {
+        Sources = calendars.Kinds;
+        _readers = calendars.Sources.Select(s => new Reader(s)).ToArray();
+        _token = _stop.Token;
+        foreach (var reader in _readers)
+        {
+            if (reader.Source.AuthGuard is not { } guard) continue;
+            reader.OnPause = delay =>
+            {
+                if (_token.IsCancellationRequested) return;
+                Pause(reader, delay);
+                NotifyStatus();
+            };
+            guard.Paused += reader.OnPause;
+        }
+    }
 
     /// <summary>Пришёл свежий срез данных.</summary>
     public event Action<CalendarSnapshot>? Updated;
+    /// <summary>Изменился ход чтения или началась пауза. Сам снимок остался прежним.</summary>
+    public event Action? StatusChanged;
+    public CalendarSnapshot? Latest => _latest;
+    public IReadOnlyList<CalendarSource> Sources { get; }
 
-    public CalendarSnapshot? Latest { get; private set; }
-    public IReadOnlyList<CalendarSource> Sources => _calendars.Kinds;
+    /// <summary>Переход между календарями при REPORT меняет только прогресс.
+    /// Подсчёт событий выполняем один раз на снимок и выбранный день.</summary>
+    public IReadOnlyList<SourceStatus> Describe(CalendarSnapshot? snapshot, DateOnly day)
+    {
+        var progress = Progress;
+        lock (_summaryLock)
+        {
+            if (_summary is not null && ReferenceEquals(snapshot, _summarySnapshot) && day == _summaryDay)
+                return _summary.Select((s, i) => s with { Progress = progress[i] }).ToArray();
 
-    /// <summary>Границы загруженного окна — за ними данных просто нет.</summary>
-    public bool HasLoadedWindow => _lastFullUtc != DateTime.MinValue;
+            _summary = SourceStatus.Describe(progress, snapshot, day);
+            _summarySnapshot = snapshot;
+            _summaryDay = day;
+            return _summary;
+        }
+    }
+
+    public IReadOnlyList<SyncProgress> Progress
+    {
+        get
+        {
+            lock (_publish)
+            {
+                var now = DateTime.UtcNow;
+                var ticks = Environment.TickCount64;
+                DateTime? Deadline(long due) => due > 0 ? now.AddMilliseconds(Math.Max(0, due - ticks)) : null;
+                return _readers.Select(reader =>
+                {
+                    var pause = Interlocked.Read(ref reader.ResumePollingAtTick);
+                    var next = reader.Current is null ? Interlocked.Read(ref reader.NextPoll) : 0;
+                    return new SyncProgress(reader.Source.Kind, reader.LastAttemptUtc, reader.Current,
+                        Deadline(Math.Max(next, pause)), pause > ticks ? Deadline(pause) : null);
+                }).ToArray();
+            }
+        }
+    }
+
+    private static void Pause(Reader reader, TimeSpan delay) =>
+        Interlocked.Exchange(ref reader.ResumePollingAtTick,
+            Environment.TickCount64 + (long)Math.Ceiling(delay.TotalMilliseconds));
+
+    private void NotifyStatus()
+    {
+        try { StatusChanged?.Invoke(); }
+        catch (Exception e) { Diagnostics.Log.Error("Обработчик состояния синхронизации упал", e); }
+    }
+
+    /// <summary>Общая часть полных окон. Отсутствующие источники отмечены в Failures.</summary>
+    public bool HasLoadedWindow { get; private set; }
     public DateTime LoadedFromUtc { get; private set; } = DateTime.UtcNow;
     public DateTime LoadedToUtc { get; private set; } = DateTime.UtcNow;
 
-    public void Start()
-    {
-        _loop ??= Task.Run(() => LoopAsync(_stop.Token));
-    }
+    public void Start() =>
+        _loop ??= Task.WhenAll(_readers.Select(reader => Task.Run(() => LoopAsync(reader))));
 
     /// <summary>
-    /// Опросить источники немедленно, не дожидаясь таймера.
-    /// <paramref name="full"/> нужен после правки вдали от сегодняшнего дня:
-    /// обычный опрос читает только ближние дни и перенос на следующую неделю
-    /// не заметил бы до четверти часа.
+    /// True только если каждый источник успешно прочитан именно этим вызовом.
+    /// При отказе и паузе Latest может содержать старые данные.
     /// </summary>
-    public Task RefreshNowAsync(bool full = false) => FetchOnceAsync(_stop.Token, full);
+    public async Task<bool> RefreshNowAsync(bool full = false)
+    {
+        var complete = await Task.WhenAll(_readers.Select(reader => FetchOnceAsync(reader, full)))
+            .ConfigureAwait(false);
+        return complete.Length != 0 && complete.All(success => success) && !_token.IsCancellationRequested;
+    }
 
     /// <summary>Попадает ли момент в дни, которые перечитывает обычный опрос.</summary>
     public static bool IsNear(DateTime utc)
@@ -71,146 +153,106 @@ public sealed class SyncService : IDisposable
         return utc > now - NearPast && utc < now + NearFuture;
     }
 
-    private async Task LoopAsync(CancellationToken ct)
+    private async Task LoopAsync(Reader reader)
     {
-        while (!ct.IsCancellationRequested)
+        while (!_token.IsCancellationRequested)
         {
-            var interval = await FetchOnceAsync(ct);
-            try
-            {
-                await Task.Delay(interval, ct);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
+            await FetchOnceAsync(reader, false, scheduled: true);
+            var due = Math.Max(Interlocked.Read(ref reader.ResumePollingAtTick), Interlocked.Read(ref reader.NextPoll));
+            var interval = TimeSpan.FromMilliseconds(Math.Max(0, due - Environment.TickCount64));
+            try { await Task.Delay(interval, _token); }
+            catch (OperationCanceledException) { return; }
         }
     }
 
-    private async Task<TimeSpan> FetchOnceAsync(CancellationToken ct, bool forceFull = false)
+    private async Task<bool> FetchOnceAsync(Reader reader, bool forceFull, bool scheduled = false)
     {
-        // Обновление после правки не должно затирать более свежие данные и время
-        // соседнего источника снимком, взятым до завершения фонового опроса.
-        try { await _poll.WaitAsync(ct); }
-        catch (OperationCanceledException) { return NormalInterval; }
+        try { await reader.Poll.WaitAsync(_token).ConfigureAwait(false); }
+        catch (OperationCanceledException) { return false; }
+        var kind = reader.Source.Kind;
         try
         {
-            // В том числе для запроса, уже стоявшего в очереди в момент отказа.
-            var remaining = _resumePollingAtTick - Environment.TickCount64;
-            if (remaining > 0) return TimeSpan.FromMilliseconds(remaining);
-            var interval = await PollAsync(ct, forceFull);
-            if (interval == AuthFailureInterval)
-                _resumePollingAtTick = Environment.TickCount64 + (long)interval.TotalMilliseconds;
-            return interval;
-        }
-        finally { _poll.Release(); }
-    }
+            if (Interlocked.Read(ref reader.ResumePollingAtTick) > Environment.TickCount64) return false;
+            Interlocked.Exchange(ref reader.ResumePollingAtTick, 0);
 
-    private async Task<TimeSpan> PollAsync(CancellationToken ct, bool forceFull)
-    {
-        var now = DateTime.UtcNow;
-        var started = Environment.TickCount64;
-        try
-        {
-            // Полное окно перечитываем изредка, ближние дни — каждый раз
-            var full = forceFull || Latest is null || now - _lastFullUtc >= FullInterval;
-            var from = full ? now - PastWindow : now - NearPast;
-            var to = full ? now + FutureWindow : now + NearFuture;
-
-            Diagnostics.Log.Debug(
-                $"Опрос: режим {(full ? "полный" : "ближний")}, окно "
-                + $"{from.ToLocalTime():dd.MM HH:mm} — {to.ToLocalTime():dd.MM HH:mm}, "
-                + $"прошлый полный {(Latest is null ? "не было" : $"{(now - _lastFullUtc).TotalMinutes:F1} мин назад")}");
-
-            // Каждый источник вкладывается в снимок и уходит в окно, как только
-            // ответил: зависший iCloud не задерживает рабочие встречи. Пока
-            // источник в пути, его данные остаются от прошлого снимка.
-            var waiting = _calendars.Kinds.ToHashSet();
-            var received = 0;
-            var snapshot = Latest ?? Empty;
-
-            // После сбоя у источника может не быть ни одного события за пределами
-            // ближних дней. Догружаем его целиком, не утяжеляя опрос соседей.
-            var failed = snapshot.Failures.Select(f => f.Source).ToHashSet();
-            (DateTime From, DateTime To) Window(CalendarSource kind) =>
-                failed.Contains(kind) ? (now - PastWindow, now + FutureWindow) : (from, to);
-
-            await foreach (var (source, fresh) in _calendars.FetchEachAsync(Window, ct))
+            var now = DateTime.UtcNow;
+            var full = forceFull || reader.LastFull is not { } last || now - last >= FullInterval
+                || Latest?.Failures.Any(f => f.Source == kind) == true;
+            var from = now - (full ? PastWindow : NearPast);
+            var to = now + (full ? FutureWindow : NearFuture);
+            var started = Environment.TickCount64;
+            lock (_publish)
             {
-                waiting.Remove(source);
-                received += fresh.Events.Count;
+                reader.LastAttemptUtc = now;
+                reader.Current = new(now, from, to, full);
+            }
+            NotifyStatus();
+            void ProgressChanged(int index, int total)
+            {
+                lock (_publish)
+                    reader.Current = reader.Current! with { CalendarIndex = index, CalendarCount = total };
+                NotifyStatus();
+            }
+            var result = await CalendarService.FetchResultAsync(reader.Source, from, to, full, _token, ProgressChanged)
+                .ConfigureAwait(false);
+            _token.ThrowIfCancellationRequested();
 
-                // Нетронутыми остаются все остальные источники, а не только те,
-                // что ещё в пути: ответившие раньше уже лежат в снимке свежими.
-                // 1.0.2 передавала только ждущих, и отказ iCloud, пришедший
-                // вторым, стирал полным опросом только что полученный Exchange
-                var others = _calendars.Kinds.Where(k => k != source).ToHashSet();
-                var previousCount = snapshot.Events.Count;
-                var (sourceFrom, sourceTo) = Window(source);
-                snapshot = SnapshotMerge.Apply(snapshot, fresh, sourceFrom, sourceTo,
-                    full || failed.Contains(source), others);
+            var fresh = result.Snapshot;
+            if (fresh.Failures.FirstOrDefault(f => f.AuthFailed) is { } refusal)
+                Pause(reader, refusal.RetryAfter ?? AuthFailureInterval);
 
-                // Окно считается загруженным, только когда ответили все:
-                // до этого за ближними днями лежат данные прошлого полного опроса
-                if (full && waiting.Count == 0)
+            // Читаем параллельно, но применяем каждый ответ к самому свежему
+            // снимку. В очередь интерфейса снимки должны попасть в том же порядке.
+            lock (_publish)
+            {
+                _token.ThrowIfCancellationRequested();
+                var others = Sources.Where(k => k != kind).ToHashSet();
+                var snapshot = SnapshotMerge.Apply(_latest ?? Empty, fresh, from, to, full, others);
+                FinishAttempt();
+                reader.Attempted = true;
+                if (full && !fresh.Partial) reader.LastFull = now;
+                if (full && _readers.All(r => r.Attempted))
                 {
-                    _lastFullUtc = now;
-                    LoadedFromUtc = from;
-                    LoadedToUtc = to;
+                    var windows = _readers.Select(r => r.LastFull).OfType<DateTime>().DefaultIfEmpty(now).ToArray();
+                    LoadedFromUtc = windows.Max() - PastWindow;
+                    LoadedToUtc = windows.Min() + FutureWindow;
+                    HasLoadedWindow = true;
                 }
-                Latest = snapshot;
-
-                Diagnostics.Log.Debug(
-                    $"Слияние {source}: было {previousCount}, в окне пришло {fresh.Events.Count}, "
-                    + $"стало {snapshot.Events.Count}, ждём ещё {waiting.Count}");
-
-                foreach (var failure in fresh.Failures)
-                    Diagnostics.Log.Debug(
-                        $"Отказ источника {failure.Source}"
-                        + $"{(failure.AuthFailed ? " (не принял учётные данные)" : "")}: {failure.Message}");
-
-                // Обработчик — чужой код, и его падение не должно останавливать
-                // синхронизацию: иначе календарь тихо застынет до перезапуска
-                try
-                {
-                    Updated?.Invoke(snapshot);
-                }
-                catch (Exception e)
-                {
-                    Diagnostics.Log.Error("Обработчик обновления упал", e);
-                }
+                _latest = snapshot;
+                try { Updated?.Invoke(snapshot); }
+                catch (Exception e) { Diagnostics.Log.Error("Обработчик обновления упал", e); }
             }
 
             Diagnostics.Log.Info(
-                $"Опрос {(full ? "полный" : "ближних дней")} занял {Environment.TickCount64 - started} мс, "
-                + $"событий {received}");
-
-            // Пароль домена мог протухнуть — следующая попытка не раньше чем
-            // через полчаса, иначе учётка уйдёт в блокировку
-            var next = snapshot.Failures.Any(f => f.AuthFailed) ? AuthFailureInterval : NormalInterval;
-            Diagnostics.Log.Debug($"Следующий опрос через {next.TotalSeconds:F0} с");
-            return next;
+                $"Опрос {kind} ({(full ? "полный" : "ближний")}) занял {Environment.TickCount64 - started} мс, "
+                + $"событий {fresh.Events.Count}, отказов {fresh.Failures.Count}");
+            return !fresh.Partial;
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            return NormalInterval;
-        }
-        catch (SourceAuthException)
-        {
-            return AuthFailureInterval;
-        }
+        catch (OperationCanceledException) when (_token.IsCancellationRequested) { return false; }
         catch (Exception e)
         {
-            // Ни одно исключение не имеет права убить цикл: следующая попытка
-            // будет через минуту, а причина останется в журнале
-            Diagnostics.Log.Error("Опрос источников сорвался", e);
-            return NormalInterval;
+            lock (_publish) FinishAttempt();
+            NotifyStatus();
+            Diagnostics.Log.Error($"Опрос {kind} сорвался", e);
+            return false;
+        }
+        finally { reader.Poll.Release(); }
+
+        void FinishAttempt()
+        {
+            reader.Current = null;
+            // Ручное чтение не переносит уже запланированный фоновый опрос.
+            if (scheduled)
+                Interlocked.Exchange(ref reader.NextPoll, Interlocked.Read(ref reader.ResumePollingAtTick) > 0
+                    ? 0 : Environment.TickCount64 + (long)NormalInterval.TotalMilliseconds);
         }
     }
 
     public void Dispose()
     {
         _stop.Cancel();
+        foreach (var reader in _readers)
+            if (reader.Source.AuthGuard is { } guard) guard.Paused -= reader.OnPause;
         _stop.Dispose();
     }
 }

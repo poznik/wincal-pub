@@ -28,14 +28,12 @@ public partial class MainWindow : Window
 
     private SyncService? _sync;
     private CalendarPipe? _pipe;
-    private string? _myAddress;
+    private string[] _myAddresses = [];
 
     /// <summary>Нужен отдельно от списка источников: отвечать на приглашения
     /// умеет только Exchange.</summary>
     private ExchangeSource? _exchange;
 
-    /// <summary>Нужен отдельно: создавать события умеют оба источника,
-    /// но каждый своим способом.</summary>
     private ICloudSource? _icloud;
     private MeetingNotifier? _notifier;
     private readonly NotificationCards _cards;
@@ -53,8 +51,7 @@ public partial class MainWindow : Window
     /// Вымышленный хост для локальной вёрстки. Файлы лежат рядом с exe, так что
     /// правка CSS видна по перезагрузке страницы, без пересборки проекта.
     /// </summary>
-    private const string AppHost = "wincal.local";
-    private const string StartUrl = $"https://{AppHost}/index.html";
+    private const string StartUrl = Bridge.StartUrl;
 
     public MainWindow()
     {
@@ -76,10 +73,13 @@ public partial class MainWindow : Window
                 Background = System.Windows.Media.Brushes.Transparent;
 
             _maxButton = new MaxButtonHitTest(this, ToggleMaximize, hover => Post("maxButtonHover", hover));
-            _maxButton.Attach();
-
-            if (PresentationSource.FromVisual(this) is HwndSource source)
+            if (NativeWindowStyle.Source(this) is { } source)
+            {
+                _maxButton.Attach(source);
                 source.AddHook(ExternalShowHook);
+                _hotkeys = new CalendarHotkeys(source, TogglePrivacy, JoinNearest);
+            }
+            Log.Info($"Глобальные клавиши WinCal: приватность {PrivacyKeyAvailable}, подключение {JoinKeyAvailable}");
 
             // Свой AUMID у окна — чтобы панель задач взяла значок окна, а не
             // ярлыка: значок окна мы меняем в полночь, значок ярлыка — нет
@@ -91,9 +91,14 @@ public partial class MainWindow : Window
         // местного времени. При смене зоны их нужно пересобрать — иначе день
         // остался бы нарисованным по старой зоне до перезапуска.
         Microsoft.Win32.SystemEvents.TimeChanged += OnSystemTimeChanged;
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += ScreensChanged;
+        Closed += (_, _) => Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= ScreensChanged;
         Closed += (_, _) => Microsoft.Win32.SystemEvents.TimeChanged -= OnSystemTimeChanged;
+        Closed += (_, _) => _hotkeys?.Dispose();
         Closed += (_, _) => _pipe?.Dispose();
         Closed += (_, _) => _updates?.Dispose();
+        Closed += (_, _) => StopSession();
+        WatchAbsence();
         Loaded += async (_, _) =>
         {
             Log.MinLevel = AccountSettings.LogLevel();
@@ -129,7 +134,7 @@ public partial class MainWindow : Window
 
         var core = Web.CoreWebView2;
         var wwwroot = Path.Combine(AppContext.BaseDirectory, "wwwroot");
-        core.SetVirtualHostNameToFolderMapping(AppHost, wwwroot, CoreWebView2HostResourceAccessKind.Allow);
+        core.SetVirtualHostNameToFolderMapping(Bridge.AppHost, wwwroot, CoreWebView2HostResourceAccessKind.Deny);
 
         var s = core.Settings;
         s.AreDefaultContextMenusEnabled = false;   // календарь, а не браузер
@@ -144,7 +149,7 @@ public partial class MainWindow : Window
         s.IsNonClientRegionSupportEnabled = true;
 
         core.WebMessageReceived += OnWebMessage;
-        core.NewWindowRequested += (_, e) => { e.Handled = true; OpenExternally(e.Uri); };
+        core.NewWindowRequested += (_, e) => { e.Handled = true; if (!_privacy.Active) OpenExternally(e.Uri); };
         core.NavigationStarting += OnNavigationStarting;
 
         core.Navigate(StartUrl);
@@ -157,38 +162,100 @@ public partial class MainWindow : Window
     /// </summary>
     private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (e.Uri.StartsWith($"https://{AppHost}/", StringComparison.OrdinalIgnoreCase)) return;
+        if (Bridge.IsAppPage(e.Uri)) return;
 
         e.Cancel = true;
-        OpenExternally(e.Uri);
+        if (!_privacy.Active) OpenExternally(e.Uri);
     }
 
     private static void OpenExternally(string uri)
     {
         if (!Uri.TryCreate(uri, UriKind.Absolute, out var parsed)) return;
-        if (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps) return;
+        if (parsed.Scheme is not ("http" or "https") || parsed.UserInfo.Length != 0 || parsed.Host.Length == 0) return;
 
-        System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+        try
         {
-            FileName = parsed.AbsoluteUri,
-            UseShellExecute = true,
-        });
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+            {
+                FileName = parsed.AbsoluteUri,
+                UseShellExecute = true,
+            });
+        }
+        catch (System.ComponentModel.Win32Exception e) { Log.Error("Не удалось открыть ссылку", e); }
     }
 
     private void OnWebMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        var message = Bridge.Parse(e.WebMessageAsJson);
-        if (message is null) return;
+        if (!Bridge.IsAppPage(e.Source) || Bridge.Parse(e.WebMessageAsJson) is not { } message) return;
+        try { Dispatch(message); }
+        catch (Exception error) when (error is JsonException or InvalidOperationException or
+            KeyNotFoundException or ArgumentException or FormatException or IOException or UnauthorizedAccessException)
+        {
+            Log.Error("Не удалось обработать сообщение окна", error);
+        }
+    }
 
+    private void Dispatch(Bridge.Incoming message)
+    {
         // Тип команды, без содержимого: по нему видно, что делал в окне —
         // листал дни, отвечал, создавал. Полей не пишем, чтобы журнал не
         // превратился в копию календаря.
         Log.Debug($"Из окна: {message.Type}");
 
+        if (_privacy.Active && message.Type is "openAccounts" or "installUpdate" or "previewNotification" or "openLink")
+            return;
+
         switch (message.Type)
         {
+            case "markChangesSeen":
+                if (!_privacy.Active && message.Payload.Deserialize<ReadChanges>(Bridge.Json) is { } seen)
+                    _changes?.MarkSeen(seen);
+                break;
+            case "requestInvitation":
+                ShowInvitation(message.Payload);
+                break;
+            case "cancelInvitation":
+                if (message.Payload.ValueKind == JsonValueKind.Object &&
+                    message.Payload.TryGetProperty("requestId", out var cancelId) &&
+                    cancelId.ValueKind == JsonValueKind.String && cancelId.GetString() == _invitation?.RequestId)
+                    _invitation = null;
+                break;
+            case "previewTransfer":
+                _invitation = null;
+                _ = PreviewTransferAsync(message.Payload);
+                break;
+            case "cancelTransfer":
+                if (message.Payload.ValueKind == JsonValueKind.Object &&
+                    message.Payload.TryGetProperty("requestId", out var requestId) && requestId.GetString() is { } previewId)
+                    CancelTransfer(previewId);
+                break;
+            case "searchMeetings":
+            case "requestWeek":
+            case "cancelSearch":
+            case "cancelWeek":
+                Explore(message);
+                break;
+            case "requestBusy":
+                if (!_privacy.Active && message.Payload.Deserialize<AvailabilityRequest>(Bridge.Json) is { } query)
+                    Post("busyIntervals", Availability.Describe(query, _sync?.Latest, _sync?.Progress ?? [], DateTime.UtcNow));
+                break;
+            case "setPrivacy":
+                SetPrivacy(message.Payload);
+                break;
+            case "saveMeetingDomains":
+                SaveMeetingDomains(message.Payload);
+                break;
+            case "joinMeeting":
+                OpenMeetingLink(message.Payload);
+                break;
             case "ready":
+                ResetExploration();
+                CancelTransfer();
+                _invitation = null;
+                _webReady = true;
+                SendNotificationScreens();
                 SendState();
+                if (_sync is null) ShowAccounts();
                 Post("updateStatus", _updates?.Status);
                 UpdateInstaller.SignalReady(Environment.GetCommandLineArgs()[1..]);
                 break;
@@ -198,6 +265,7 @@ public partial class MainWindow : Window
                 break;
 
             case "installUpdate":
+                if (_busy) break;
                 if (_updates?.Status is { State: "ready" or "offer" or "failed", Version: { } version } &&
                     System.Windows.MessageBox.Show(this, $"Установить WinCal {version}? Календарь закроется и откроется снова.",
                         "Обновление WinCal", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No)
@@ -209,14 +277,23 @@ public partial class MainWindow : Window
                 var updated = message.Payload.Deserialize<UiSettings>(Bridge.Json);
                 if (updated is not null)
                 {
-                    if (updated.NotificationMode == "windows" && _settings.NotificationMode != "windows")
-                        _cards.CloseAll();
-                    SettingsStore.Save(_settings = updated);
+                    var changed = updated.NotificationMode != _settings.NotificationMode ||
+                        !(updated.MutedCalendarIds ?? []).SequenceEqual(_settings.MutedCalendarIds ?? []);
+                    if (updated.NotificationMonitor != _settings.NotificationMonitor) _cards.CloseAll();
+                    SettingsStore.Save(updated);
+                    _settings = updated;
+                    if (changed)
+                    {
+                        _notifier?.SettingsChanged();
+                        if (updated.NotificationMode is "windows" or "off") _cards.CloseAll();
+                        else if (_sync?.Latest is { } view)
+                            _cards.Refresh(view.Events, _notifier?.LocalStarts ?? [], DateTime.UtcNow, _privacy);
+                    }
                 }
                 break;
 
             case "previewNotification":
-                if (!_cards.Preview()) Post("previewFailed");
+                if (_settings.NotificationMode == "wincal" && !_cards.Preview()) Post("previewFailed");
                 break;
 
 
@@ -247,15 +324,11 @@ public partial class MainWindow : Window
                 if (message.Payload.ValueKind == JsonValueKind.Object &&
                     message.Payload.TryGetProperty("date", out var date) &&
                     DateTime.TryParse(date.GetString(), out var picked) &&
-                    picked.Date != _shownDate)
+                    picked.Year is >= 2 and <= 9998 && picked.Date != _shownDate)
                 {
                     _shownDate = picked.Date;
                     if (_sync?.Latest is { } current) SendSnapshot(current);
                 }
-                break;
-
-            case "respond":
-                _ = RespondAsync(message.Payload);
                 break;
 
             case "localReminder":
@@ -272,35 +345,26 @@ public partial class MainWindow : Window
                 break;
 
             case "createEvent":
-                _ = CreateEventAsync(message.Payload);
-                break;
-
             case "deleteEvent":
-                _ = DeleteEventAsync(message.Payload);
-                break;
-
             case "updateEvent":
-                _ = UpdateEventAsync(message.Payload);
-                break;
-
             case "moveEvent":
-                _ = MoveEventAsync(message.Payload);
-                break;
-
+            case "copyEvent":
             case "setReminders":
-                _ = SetRemindersAsync(message.Payload);
+            case "respond":
+                _ = RunWriteAsync(message.Type, message.Payload);
                 break;
 
             case "openAccounts":
+                SendNotificationScreens();
                 Post("accounts", AccountsDialog.ToUi(AccountSettings.Load()));
                 break;
 
             case "testAccounts":
-                _ = TestAccountsAsync(message.Payload);
+                _ = AccountsAsync(message.Payload, test: true);
                 break;
 
             case "saveAccounts":
-                _ = SaveAccountsAsync(message.Payload);
+                _ = AccountsAsync(message.Payload, test: false);
                 break;
 
             case "openLink":
@@ -313,9 +377,11 @@ public partial class MainWindow : Window
     private async Task InstallUpdateAsync()
     {
         // Пока загружается подтверждённая версия, не даём начать новую правку встречи.
+        if (_busy) return;
+        _busy = true;
         Web.IsEnabled = false;
         try { await _updates!.RunAsync(manual: true, install: true); }
-        finally { Web.IsEnabled = true; }
+        finally { Web.IsEnabled = true; _busy = false; }
     }
 
     private void StartSync()
@@ -324,7 +390,7 @@ public partial class MainWindow : Window
         {
             var accounts = AccountSettings.Load();
             var (exchange, icloud) = (accounts.Exchange, accounts.ICloud);
-            _myAddress = exchange?.Email;
+            _myAddresses = string.IsNullOrWhiteSpace(exchange?.Email) ? [] : [exchange.Email];
             var sources = new List<ICalendarSource>();
 
             if (exchange is not null) sources.Add(_exchange = new ExchangeSource(exchange));
@@ -337,13 +403,14 @@ public partial class MainWindow : Window
                 // Первый запуск: показываем окно доступов, иначе приложение
                 // просто стояло бы с пустым календарём без объяснений
                 Log.Warn("Ни один источник не настроен — открываю окно доступов");
-                Dispatcher.BeginInvoke(ShowAccounts);
+                if (_webReady) ShowAccounts();
                 return;
             }
 
             _cards.CloseAll();
-            _notifier = new MeetingNotifier(OnToastAction, _cards);
+            _notifier = new MeetingNotifier(OnToastAction, _cards, () => _privacy, () => _settings);
             var sync = _sync = new SyncService(new CalendarService(sources));
+            StartChanges(accounts, sync);
             SendSyncStatus(null);
             // Опрос идёт в фоне, а трогать WebView2 можно только из потока окна
             sync.Updated += snapshot => Dispatcher.BeginInvoke(() =>
@@ -352,9 +419,14 @@ public partial class MainWindow : Window
                 Log.Info($"Снимок: календарей {snapshot.Calendars.Count},"
                          + $" событий {snapshot.Events.Count}, отказов {snapshot.Failures.Count}");
                 foreach (var failure in snapshot.Failures)
-                    Log.Warn($"{failure.Source}: {failure.Message}");
+                    Log.Warn($"{failure.Source}: ошибка чтения, отказ входа {failure.AuthFailed}");
                 SendSnapshot(snapshot);
+                _changes?.Observe(snapshot);
                 _notifier?.Check(snapshot.Events);
+            });
+            sync.StatusChanged += () => Dispatcher.BeginInvoke(() =>
+            {
+                if (_sync == sync && _webReady) SendSyncStatus(sync.Latest);
             });
             sync.Start();
         }
@@ -370,19 +442,24 @@ public partial class MainWindow : Window
     /// </summary>
     private CalendarView? Shared() =>
         _sync is { HasLoadedWindow: true, Latest: { } snapshot } sync
-            ? new CalendarView(snapshot, sync.Sources, _myAddress is { Length: > 0 } me ? [me] : [])
+            ? new CalendarView(snapshot, sync.Sources, _myAddresses) { Presentation = _privacy }
             : null;
 
     private void SendState()
     {
         Post("theme", new { dark = SystemTheme.IsDark, mica = _micaEnabled });
+        SendPrivacy();
         Post("settings", _settings);
         if (_sync?.Latest is { } snapshot) SendSnapshot(snapshot);
         else SendSyncStatus(null);
+        SendChanges();
     }
+
+    private UiMapper.Inbox? _inbox;
 
     private void SendSnapshot(CalendarSnapshot snapshot)
     {
+        if (!ReferenceEquals(snapshot, _indexedSnapshot)) ClearSearchIndex();
         var from = _shownDate - SentWindow;
         var to = _shownDate + SentWindow + TimeSpan.FromDays(1);
 
@@ -395,21 +472,18 @@ public partial class MainWindow : Window
         // Счётчик у календаря — сколько приглашений ждут ответа. Считаем по
         // всему загруженному окну, а не по видимому дню: это про «разгрести»,
         // а не про «что сегодня».
-        var invitations = snapshot.Events
-            .Where(e => e.CanRespond && e.MyResponse == ResponseKind.NoResponse).ToList();
-        var pending = invitations
-            .GroupBy(e => e.CalendarId)
-            .ToDictionary(g => g.Key, g => g.Count());
+        if (!_privacy.Active && _inbox?.Snapshot != snapshot) _inbox = new UiMapper.Inbox(snapshot, _sync?.Progress);
+        var calendars = snapshot.Calendars.ToDictionary(c => c.Id);
 
         Post("state", new
         {
-            calendars = snapshot.Calendars.Select(c =>
-                UiMapper.Calendar(c, pending.GetValueOrDefault(c.Id))),
-            events = events.Select(UiMapper.Event),
-            monitorEvents = UiMapper.MonitorEvents(snapshot.Events, DateTime.Today),
+            calendars = snapshot.Calendars.Select((c, i) =>
+                UiMapper.Calendar(c, _inbox?.Pending.GetValueOrDefault(c.Id) ?? 0, _privacy, i)),
+            events = events.Select(e => UiMapper.Event(e, calendars.GetValueOrDefault(e.CalendarId), _privacy)),
+            monitorEvents = UiMapper.MonitorEvents(snapshot.Events, DateTime.Today, _privacy),
             shownDate = _shownDate.ToString("yyyy-MM-dd"),
-            inbox = invitations.Select(e => UiMapper.Invitation(e, snapshot.Events)),
-            localStarts = _notifier?.LocalStarts,
+            inbox = _inbox?.Items ?? [],
+            localStarts = _privacy.Active ? [] : _notifier?.LocalStarts,
 
             // Границы загруженного окна: за ними день пуст не потому, что
             // встреч нет, а потому что данные не запрашивались
@@ -423,599 +497,230 @@ public partial class MainWindow : Window
     private void SendSyncStatus(CalendarSnapshot? snapshot)
     {
         if (_sync is null) return;
-        var sources = _sync.Sources.Select(kind =>
-        {
-            var failure = snapshot?.Failures.FirstOrDefault(f => f.Source == kind);
-            return new
-            {
-                group = kind == CalendarSource.ICloud ? "iCloud" : "Exchange",
-                lastSuccessUtc = snapshot?.LastSuccessUtc.TryGetValue(kind, out var time) == true
-                    ? time : (DateTime?)null,
-                failed = failure is not null,
-                authFailed = failure?.AuthFailed ?? false,
-            };
-        });
-        Post("syncStatus", new { sources });
+        Post("syncStatus", SyncDiagnostics.Describe(_sync, snapshot, _privacy.Mode, _shownDate));
     }
 
     /// <summary>Показать окно доступов — из меню значка или при первом запуске.</summary>
     public void ShowAccounts()
     {
+        if (_privacy.Active) return;
         Show();
         Activate();
+        SendNotificationScreens();
         Post("accounts", AccountsDialog.ToUi(AccountSettings.Load()));
     }
 
     public void ShowUpdates()
     {
+        if (_privacy.Active) return;
         RestoreFromTray();
         Post("showUpdates", AccountsDialog.ToUi(AccountSettings.Load()));
     }
 
-    private async Task TestAccountsAsync(JsonElement payload)
+    // Все точки входа работают на Dispatcher. Пока меняется встреча, не заменяем
+    // клиентов, не закрываем приложение установщиком и не принимаем вторую запись.
+    private bool _busy;
+    private bool _webReady;
+
+    private void StopSession()
     {
-        var accounts = AccountsDialog.FromUi(payload, AccountSettings.Load());
-        var (ok, message) = await AccountsDialog.TestAsync(accounts);
-        Post("accountsResult", new { ok, message, close = false });
+        ResetExploration();
+        CancelTransfer();
+        _invitation = null;
+        StopChanges();
+        var old = _sync;
+        _sync = null;
+        old?.Dispose();
+        _exchange = null;
+        _icloud?.Dispose();
+        _icloud = null;
+        _myAddresses = [];
+        _notifier = null;
+        _inbox = null;
+        _cards.CloseAll();
     }
 
-    private async Task SaveAccountsAsync(JsonElement payload)
+    private async Task AccountsAsync(JsonElement payload, bool test)
     {
+        if (_privacy.Active) return;
+        if (_busy)
+        {
+            Post("accountsResult", new { ok = false, message = "Дождись завершения текущего действия." });
+            return;
+        }
+        _busy = true;
         try
         {
-            var accounts = AccountsDialog.FromUi(payload, AccountSettings.Load());
-            if (accounts.Exchange is null && accounts.ICloud is null)
+            var current = AccountSettings.Load();
+            var accounts = AccountsDialog.FromUi(payload, current);
+            if (!accounts.Configured)
+                throw new InvalidOperationException("Заполни хотя бы один источник.");
+            if (test)
             {
-                Post("accountsResult", new { ok = false, message = "Заполни хотя бы один источник" });
+                var (ok, message) = await AccountsDialog.TestAsync(accounts);
+                if (!_privacy.Active) Post("accountsResult", new { ok, message, close = false });
                 return;
             }
 
             CredentialStore.Save(accounts);
-            Post("accountsResult", new { ok = true, close = true });
-
-            // Пересобираем источники: пароли могли смениться. Старый клиент
-            // iCloud держит HttpClient, и без Dispose каждое сохранение
-            // настроек оставляло бы за собой ещё одно живое соединение.
-            _sync?.Dispose();
-            _sync = null;
-            _exchange = null;
-            _icloud?.Dispose();
-            _icloud = null;
-            StartSync();
-        }
-        catch (Exception e)
-        {
-            Log.Error("Не удалось сохранить доступы", e);
-            Post("accountsResult", new { ok = false, message = e.Message });
-        }
-    }
-
-    /// <summary>
-    /// Создать событие. Участников здесь нет и не появится: приложение создаёт
-    /// только личный блок времени, никого не приглашая.
-    /// </summary>
-    private async Task CreateEventAsync(JsonElement payload)
-    {
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object) return;
-
-            var calendarId = payload.GetProperty("calendarId").GetString();
-            var subject = payload.GetProperty("subject").GetString()?.Trim();
-            var startOk = DateTime.TryParse(payload.GetProperty("startLocal").GetString(), out var start);
-            var endOk = DateTime.TryParse(payload.GetProperty("endLocal").GetString(), out var end);
-
-            if (string.IsNullOrEmpty(calendarId) || string.IsNullOrEmpty(subject) || !startOk || !endOk)
+            if (accounts != current || _sync == null)
             {
-                Post("createResult", new { ok = false, message = "Заполни тему и выбери календарь" });
-                return;
-            }
-
-            // Создание ограничено одними сутками.
-            if (end <= start || end - start > TimeSpan.FromHours(24))
-            {
-                Post("createResult", new { ok = false, message = "Некорректная длительность" });
-                return;
-            }
-
-            // Без списка Exchange поставит своё напоминание по умолчанию, а iCloud — никакого
-            var hasReminders = payload.TryGetProperty("reminders", out _);
-            var reminders = hasReminders ? ParseReminders(payload) : null;
-            if (hasReminders && reminders is null)
-            {
-                Post("createResult", new { ok = false, message = "Некорректное время напоминания" });
-                return;
-            }
-
-            Log.Info($"Создаю событие «{subject}» {start:dd.MM HH:mm}–{end:HH:mm} в {calendarId}"
-                     + (reminders is null ? "" : $", напоминания: {Describe(reminders)}"));
-
-            if (calendarId.StartsWith("exchange:", StringComparison.Ordinal))
-            {
-                if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-                await _exchange.CreateAsync(subject, start.ToUniversalTime(), end.ToUniversalTime(),
-                    reminders: reminders);
-            }
-            else
-            {
-                if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-                await _icloud.CreateAsync(calendarId, subject,
-                    start.ToUniversalTime(), end.ToUniversalTime(), reminders: reminders);
-            }
-
-            Log.Info("Событие создано");
-            Post("createResult", new { ok = true });
-
-            // Ближний опрос не увидит событие на дальний день: заготовка уйдёт,
-            // а сама встреча появится только с полным опросом через четверть часа
-            if (_sync is not null) await _sync.RefreshNowAsync(full: !SyncService.IsNear(start.ToUniversalTime()));
-        }
-        catch (Exception e)
-        {
-            Log.Error("Не удалось создать событие", e);
-            Post("createResult", new { ok = false, message = e.Message });
-        }
-    }
-
-    /// <summary>
-    /// Удалить событие. В обоих источниках оно уходит в корзину, а не
-    /// стирается: ошибочное удаление должно быть поправимо.
-    /// </summary>
-    private async Task DeleteEventAsync(JsonElement payload)
-    {
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object || _sync?.Latest is not { } snapshot) return;
-
-            var id = payload.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
-            var target = id is null ? null : snapshot.Events.FirstOrDefault(e => e.Key == id);
-            if (target is null)
-            {
-                Post("deleteResult", new { ok = false, message = "Событие не найдено" });
-                return;
-            }
-
-            Log.Info($"Удаляю событие «{target.Subject}» ({target.Source})");
-
-            if (target.Source == CalendarSource.Exchange)
-            {
-                if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-                await _exchange.DeleteAsync(target.ExternalId);
-            }
-            else
-            {
-                if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-                if (target.ResourceUrl is null)
-                    throw new InvalidOperationException("Неизвестен адрес события в iCloud");
-                await _icloud.DeleteAsync(target.ResourceUrl);
-            }
-
-            Log.Info("Событие удалено");
-            Post("deleteResult", new { ok = true });
-
-            // Ближний опрос оставил бы на месте событие с дальнего дня и
-            // остальные повторы ряда — они живут за пределами его окна
-            if (_sync is not null)
-                await _sync.RefreshNowAsync(full: target.Recurring || !SyncService.IsNear(target.StartUtc));
-        }
-        catch (Exception e)
-        {
-            Log.Error("Не удалось удалить событие", e);
-            Post("deleteResult", new { ok = false, message = e.Message });
-        }
-    }
-
-    /// <summary>
-    /// Изменить событие из панели. Приходит только то, что поменяли в форме.
-    ///
-    /// О правке люди узнают лишь при флаге notify: без него она остаётся в
-    /// своём календаре, как и ответ на приглашение. Участники правятся только
-    /// у встреч Exchange.
-    ///
-    /// Результат отдаём после перечитывания календаря: в Exchange у события
-    /// после правки новый идентификатор, и панели нужно знать, что показывать.
-    /// </summary>
-    private async Task UpdateEventAsync(JsonElement payload)
-    {
-        void Fail(string message) => Post("updateResult", new { ok = false, message });
-
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object || _sync?.Latest is not { } snapshot) return;
-
-            string? Text(string name) =>
-                payload.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-            bool Flag(string name) =>
-                payload.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.True;
-
-            var id = Text("id");
-            var target = id is null ? null : snapshot.Events.FirstOrDefault(e => e.Key == id);
-            if (target is null) { Fail("Событие не найдено — обнови календарь и повтори"); return; }
-            if (!target.CanEdit) { Fail("Это событие править нельзя"); return; }
-
-            var subject = Text("subject")?.Trim();
-            if (subject is { Length: 0 }) { Fail("Тема не может быть пустой"); return; }
-
-            DateTime? startUtc = null, endUtc = null;
-            if (Text("startLocal") is { } startText && Text("endLocal") is { } endText)
-            {
-                if (!DateTime.TryParse(startText, out var start) || !DateTime.TryParse(endText, out var end))
-                { Fail("Проверь дату и время"); return; }
-                if (end <= start) { Fail("Окончание должно быть позже начала"); return; }
-                if (end - start > TimeSpan.FromDays(31)) { Fail("Некорректная длительность"); return; }
-
-                startUtc = start.ToUniversalTime();
-                endUtc = end.ToUniversalTime();
-            }
-
-            List<string>? attendees = null;
-            if (payload.TryGetProperty("attendees", out var list) && list.ValueKind == JsonValueKind.Array)
-            {
-                attendees = [];
-                foreach (var item in list.EnumerateArray())
+                StopSession();
+                var updated = AccountsDialog.ForAccounts(_settings, current, accounts);
+                if (updated != _settings)
                 {
-                    var address = item.ValueKind == JsonValueKind.String ? item.GetString()?.Trim() : null;
-                    if (string.IsNullOrEmpty(address) || !System.Net.Mail.MailAddress.TryCreate(address, out _))
-                    { Fail($"Не похоже на адрес: {address}"); return; }
-                    attendees.Add(address);
+                    _settings = updated;
+                    SettingsStore.Save(updated);
                 }
+                Post("resetSession");
+                SendPrivacy();
+                Post("settings", _settings);
+                StartSync();
             }
+            Post("accountsResult", new { ok = true, close = true });
+        }
+        catch (Exception e)
+        {
+            Log.Error("Ошибка настройки доступа", e);
+            Post("accountsResult", new { ok = false, message = e is InvalidOperationException
+                ? e.Message : "Не удалось обработать настройки доступа." });
+        }
+        finally { _busy = false; }
+    }
 
-            var calendarId = Text("calendarId") ?? target.CalendarId;
-            var moving = calendarId != target.CalendarId;
-            var fromExchange = target.Source == CalendarSource.Exchange;
-            var toExchange = calendarId.StartsWith("exchange:", StringComparison.Ordinal);
-            var wholeSeries = target.Recurring && Flag("wholeSeries");
+    private async Task RunWriteAsync(string type, JsonElement payload)
+    {
+        var operationId = payload.ValueKind == JsonValueKind.Object &&
+            payload.TryGetProperty("operationId", out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString() : null;
 
-            if (moving && target.Recurring)
-            { Fail("У повторяющейся встречи календарь не меняется"); return; }
-            if (attendees is not null && !(fromExchange && toExchange))
-            { Fail("Участники есть только у встреч Exchange"); return; }
-            if (moving && fromExchange != toExchange && target.Attendees.Count > 0)
-            { Fail("Встречу с участниками в другой календарь не перенести"); return; }
+        DateTime? pendingSinceUtc = null;
+        string[] pendingGroups = [];
+        bool pendingFull = false;
+        TransferConfirmation? transfer = null;
+        CalEvent? verifiedSource = null;
 
-            var edit = new EventEdit
+        void Reply(bool ok, string? message = null, string? id = null, bool notify = false, bool awaitingSync = false,
+            bool partial = false)
+        {
+            var reply = type switch
             {
-                Subject = subject,
-                StartUtc = startUtc,
-                EndUtc = endUtc,
-                Body = Text("body")?.Replace("\r\n", "\n").Trim(),
-                Attendees = attendees,
+                "createEvent" => "createResult",
+                "deleteEvent" => "deleteResult",
+                "moveEvent" => "moveResult",
+                "copyEvent" => "copyResult",
+                "updateEvent" => "updateResult",
+                "setReminders" => "remindersResult",
+                _ => ok ? "responded" : "respondFailed",
             };
-
-            // Письма уходят только из Exchange и только по явному «да»
-            var notify = fromExchange && toExchange && Flag("notify");
-
-            Log.Info($"Меняю событие «{target.Subject}» ({target.Source})"
-                     + (wholeSeries ? ", весь ряд" : "")
-                     + (moving ? $", перенос в {calendarId}" : "")
-                     + (attendees is not null ? $", участников станет {attendees.Count}" : "")
-                     + (notify ? ", с оповещением участников" : ", без оповещения"));
-
-            if (moving && fromExchange != toExchange)
+            if (_privacy.Active)
             {
-                await MoveBetweenSourcesAsync(target, calendarId, edit);
+                Post(reply, new { operationId, ok, notify, partial, message = ok ? null : "Операция недоступна или не подтверждена." });
+                return;
             }
-            else if (fromExchange)
+            Post(reply, new
             {
-                if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-                if (!edit.IsEmpty)
-                    await _exchange.UpdateAsync(target.ExternalId, edit, wholeSeries, notify);
-            }
-            else
-            {
-                if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-                if (!edit.IsEmpty)
-                    await _icloud.UpdateAsync(target.ResourceUrl!, target.StartUtc, edit, wholeSeries);
-                if (moving)
-                    await _icloud.MoveAsync(target.ResourceUrl!, calendarId);
-            }
-
-            Log.Info("Событие изменено");
-
-            // Ближний опрос не увидит ни ряд целиком, ни перенос на дальний день
-            var newStart = startUtc ?? target.StartUtc;
-            var near = !wholeSeries && SyncService.IsNear(target.StartUtc) && SyncService.IsNear(newStart);
-            await _sync.RefreshNowAsync(full: !near);
-
-            var newSubject = subject ?? target.Subject;
-            var updated = _sync.Latest?.Events.FirstOrDefault(e =>
-                e.CalendarId == calendarId && e.StartUtc == newStart && e.Subject == newSubject);
-            Post("updateResult", new { ok = true, id = updated?.Key });
+                operationId, ok, message, id, notify, awaitingSync, pendingSinceUtc, pendingGroups, pendingFull,
+                partial, sourceId = verifiedSource?.Key, targetId = transfer == null ? null : id,
+                sourceStartLocal = (verifiedSource?.StartUtc ?? transfer?.SourceStart)?.ToLocalTime().ToString("s"),
+                targetStartLocal = transfer?.TargetStart.ToLocalTime().ToString("s"),
+            });
         }
-        catch (Exception e)
+
+        if (_privacy.Active || _busy || _sync is not { } sync)
         {
-            Log.Error("Не удалось изменить событие", e);
-            Fail(e.Message);
+            Reply(false, "Дождись завершения текущей операции и загрузки календаря.");
+            return;
         }
-    }
-
-    /// <summary>
-    /// Перенести событие в другой календарь — пункт «В календарь» в меню
-    /// события. Повторяющаяся встреча переезжает всем рядом: одно вхождение
-    /// в чужом календаре оставило бы ряд с дырой, которую нечем объяснить.
-    ///
-    /// Писем здесь нет и быть не может: встреча с участниками не переносится.
-    /// </summary>
-    private async Task MoveEventAsync(JsonElement payload)
-    {
-        void Fail(string message) => Post("moveResult", new { ok = false, message });
-
+        _busy = true;
         try
         {
-            if (payload.ValueKind != JsonValueKind.Object || _sync?.Latest is not { } snapshot) return;
-
-            string? Text(string name) =>
-                payload.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
-
-            var id = Text("id");
-            var calendarId = Text("calendarId");
-            var target = id is null ? null : snapshot.Events.FirstOrDefault(e => e.Key == id);
-            if (target is null) { Fail("Событие не найдено — обнови календарь и повтори"); return; }
-            if (!target.CanEdit) { Fail("Это событие перенести нельзя"); return; }
-            if (calendarId is null || calendarId == target.CalendarId) return;
-            if (snapshot.Calendars.FirstOrDefault(c => c.Id == calendarId) is not { CanCreate: true })
-            { Fail("В этот календарь писать нельзя"); return; }
-            if (target.Attendees.Count > 0)
-            { Fail("Встречу с участниками в другой календарь не перенести"); return; }
-
-            var toExchange = calendarId.StartsWith("exchange:", StringComparison.Ordinal);
-            var sameSource = toExchange == (target.Source == CalendarSource.Exchange);
-
-            Log.Info($"Переношу событие «{target.Subject}» ({target.Source}) в {calendarId}"
-                     + (target.Recurring ? ", весь ряд" : ""));
-
-            if (sameSource)
+            WriteResult result;
+            try
             {
-                // В Exchange календарь один, так что это всегда iCloud. Ресурс
-                // переезжает целиком — ряд повторов вместе с исключениями
-                if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-                await _icloud.MoveAsync(target.ResourceUrl!, calendarId);
+                if (!Guid.TryParseExact(operationId, "D", out _) ||
+                    payload.Deserialize<CalendarCommand>(Bridge.Json) is not { } command)
+                    throw new JsonException();
+                pendingGroups = ChangedGroups(sync.Latest, command);
+                if (type is "copyEvent" or "moveEvent" || type == "updateEvent" && command.PreviewToken != null)
+                    transfer = _confirmation;
+                CancelTransfer();
+                var previousItem = command.Id == null ? null : sync.Latest?.Events.FirstOrDefault(e => e.Key == command.Id);
+                var invitation = type == "respond" ? await RecheckInvitationAsync(command, sync) : null;
+                _invitation = null;
+                result = await new CalendarCommands(sync, _exchange, _icloud).ExecuteAsync(type, command, transfer, invitation);
+                _changes?.ConfirmWrite(type, result, previousItem, transfer != null);
+                pendingSinceUtc = DateTime.UtcNow;
+                pendingFull = result.Full;
             }
-            else if (target.Recurring)
+            catch (TransferIncompleteException incomplete) when (transfer != null)
             {
-                await MoveSeriesBetweenSourcesAsync(target, calendarId);
+                Log.Warn($"Нужно проверить оба календаря после {type}.");
+                pendingSinceUtc = DateTime.UtcNow;
+                pendingFull = true;
+                var previous = sync.Latest;
+                await RereadAsync(sync, true);
+                verifiedSource = VerifiedSource(transfer, previous, sync.Latest);
+                var copy = new WriteResult(true, transfer.Prepared.Destination.Id, incomplete.ExternalId, transfer.TargetStart);
+                Reply(false, incomplete.Message, await TargetKeyAsync(transfer, copy, sync.Latest, previous), partial: true);
+                return;
             }
-            else
+            catch (Exception e)
             {
-                await MoveBetweenSourcesAsync(target, calendarId, new EventEdit());
+                if (transfer == null) Log.Error($"Не удалось выполнить {type}", e);
+                else Log.Warn($"Не удалось выполнить {type} ({e.GetType().Name})");
+                Reply(false, e switch
+                {
+                    SourceAuthException => "Вход отклонён. Проверь доступы. Повторный вход отложен на 30 минут после отказа.",
+                    InvalidOperationException or NotSupportedException => e.Message,
+                    JsonException => "Проверь данные встречи.",
+                    _ => "Нет подтверждения от сервера. Проверь календарь перед повтором.",
+                });
+                if (e is not (JsonException or NotSupportedException or SourceAuthException)
+                    && !(type == "respond" && e is InvalidOperationException)) _ = RereadAsync(sync, true);
+                return;
             }
 
-            Log.Info("Событие перенесено");
-
-            // Ближний опрос не увидит ряд целиком
-            await _sync.RefreshNowAsync(full: target.Recurring || !SyncService.IsNear(target.StartUtc));
-
-            var moved = _sync.Latest?.Events.FirstOrDefault(e =>
-                e.CalendarId == calendarId && e.StartUtc == target.StartUtc && e.Subject == target.Subject);
-            Post("moveResult", new { ok = true, id = moved?.Key });
+            // Подтверждение записи не зависит от доступности повторного чтения.
+            if (type is "createEvent" or "deleteEvent" or "respond")
+            {
+                Reply(true, notify: result.Notify, awaitingSync: true);
+                _ = RereadAsync(sync, result.Full);
+                return;
+            }
+            var before = sync.Latest;
+            var fresh = await RereadAsync(sync, result.Full);
+            if (transfer != null) verifiedSource = VerifiedSource(transfer, before, sync.Latest);
+            Reply(true, id: await TargetKeyAsync(transfer, result, sync.Latest, before), awaitingSync: !fresh);
         }
+        finally { _busy = false; }
+    }
+
+    private static async Task<bool> RereadAsync(SyncService sync, bool full)
+    {
+        try { return await sync.RefreshNowAsync(full); }
         catch (Exception e)
         {
-            Log.Error("Не удалось перенести событие", e);
-            Fail(e.Message);
+            Log.Error("Не удалось перечитать календарь", e);
+            return false;
         }
-    }
-
-    /// <summary>
-    /// Ряд повторов между Exchange и iCloud. Порядок тот же, что у одиночного
-    /// события: сначала новый ряд, потом удаление старого.
-    /// </summary>
-    private async Task MoveSeriesBetweenSourcesAsync(CalEvent target, string calendarId)
-    {
-        if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-        if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-
-        if (target.Source == CalendarSource.Exchange)
-        {
-            var series = await _exchange.ReadSeriesAsync(target.ExternalId);
-            await _icloud.CreateSeriesAsync(calendarId, series);
-            await _exchange.DeleteSeriesAsync(target.ExternalId);
-        }
-        else
-        {
-            var series = await _icloud.ReadSeriesAsync(target.ResourceUrl!);
-            await _exchange.CreateSeriesAsync(series);
-            await _icloud.DeleteAsync(target.ResourceUrl!);
-        }
-    }
-
-    /// <summary>
-    /// Перенос между Exchange и iCloud: общего действия у них нет, поэтому
-    /// событие создаётся в новом календаре и только потом удаляется в старом.
-    /// Порядок такой, чтобы сбой посередине оставил два события, а не ни одного.
-    /// </summary>
-    private async Task MoveBetweenSourcesAsync(CalEvent target, string calendarId, EventEdit edit)
-    {
-        if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-        if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-
-        var subject = edit.Subject ?? target.Subject;
-        var start = edit.StartUtc ?? target.StartUtc;
-        var end = edit.EndUtc ?? target.EndUtc;
-        var body = edit.Body ?? target.Body;
-
-        // Напоминания переезжают вместе с событием: от них зависит, придёт ли
-        // уведомление, и перенос не должен молча его отключать
-        if (target.Source == CalendarSource.Exchange)
-        {
-            await _icloud.CreateAsync(calendarId, subject, start, end, target.Location, body, target.Reminders);
-            await _exchange.DeleteAsync(target.ExternalId);
-        }
-        else
-        {
-            await _exchange.CreateAsync(subject, start, end, target.Location, body, target.Reminders);
-            await _icloud.DeleteAsync(target.ResourceUrl!);
-        }
-    }
-
-    /// <summary>Самое раннее напоминание — за четыре недели: дальше уже не про встречу.</summary>
-    private const int MaxReminderMinutes = 4 * 7 * 24 * 60;
-
-    /// <summary>
-    /// Список напоминаний из сообщения страницы, без повторов. null — списка
-    /// нет или в нём что-то кроме минут от нуля до четырёх недель.
-    /// </summary>
-    private static List<int>? ParseReminders(JsonElement payload)
-    {
-        if (!payload.TryGetProperty("reminders", out var list) || list.ValueKind != JsonValueKind.Array)
-            return null;
-
-        var reminders = new List<int>();
-        foreach (var item in list.EnumerateArray())
-        {
-            if (!item.TryGetInt32(out var minutes) || minutes is < 0 or > MaxReminderMinutes) return null;
-            if (!reminders.Contains(minutes)) reminders.Add(minutes);
-        }
-        return reminders;
-    }
-
-    private static string Describe(IReadOnlyList<int> reminders) =>
-        reminders.Count == 0 ? "нет" : string.Join(", ", reminders.Select(m => $"{m} мин"));
-
-    /// <summary>
-    /// Поменять напоминания из панели события. Напоминание личное: писем здесь
-    /// нет ни при каком раскладе, поэтому и вопроса «оповестить?» тоже нет.
-    /// У чужих встреч Exchange оно меняется так же, как у своих.
-    /// </summary>
-    private async Task SetRemindersAsync(JsonElement payload)
-    {
-        void Fail(string message) => Post("remindersResult", new { ok = false, message });
-
-        try
-        {
-            if (payload.ValueKind != JsonValueKind.Object || _sync?.Latest is not { } snapshot) return;
-
-            var id = payload.TryGetProperty("id", out var idProp) ? idProp.GetString() : null;
-            var target = id is null ? null : snapshot.Events.FirstOrDefault(e => e.Key == id);
-            if (target is null) { Fail("Событие не найдено — обнови календарь и повтори"); return; }
-            if (!target.CanSetReminders) { Fail("Напоминания у этого события здесь не меняются"); return; }
-
-            if (ParseReminders(payload) is not { } reminders) { Fail("Некорректное время напоминания"); return; }
-            if (!target.MultipleReminders && reminders.Count > 1)
-            { Fail("В Exchange у встречи одно напоминание"); return; }
-
-            var wholeSeries = target.Recurring &&
-                              payload.TryGetProperty("wholeSeries", out var series) &&
-                              series.ValueKind == JsonValueKind.True;
-            var edit = new EventEdit { Reminders = reminders };
-
-            Log.Info($"Напоминания «{target.Subject}» ({target.Source}): {Describe(reminders)}"
-                     + (wholeSeries ? ", весь ряд" : ""));
-
-            if (target.Source == CalendarSource.Exchange)
-            {
-                if (_exchange is null) throw new InvalidOperationException("Exchange не настроен");
-                await _exchange.UpdateAsync(target.ExternalId, edit, wholeSeries, notifyAttendees: false);
-            }
-            else
-            {
-                if (_icloud is null) throw new InvalidOperationException("iCloud не настроен");
-                await _icloud.UpdateAsync(target.ResourceUrl!, target.StartUtc, edit, wholeSeries);
-            }
-
-            Log.Info("Напоминания изменены");
-
-            // Ближний опрос не увидит остальные повторы ряда
-            await _sync.RefreshNowAsync(full: wholeSeries || !SyncService.IsNear(target.StartUtc));
-
-            // В Exchange у встречи после правки новый идентификатор, а с ним и ключ
-            var updated = _sync.Latest?.Events.FirstOrDefault(e =>
-                e.CalendarId == target.CalendarId && e.StartUtc == target.StartUtc && e.Subject == target.Subject);
-            Post("remindersResult", new { ok = true, id = updated?.Key });
-        }
-        catch (Exception e)
-        {
-            Log.Error("Не удалось изменить напоминания", e);
-            Fail(e.Message);
-        }
-    }
-
-    /// <summary>
-    /// Ответ на приглашение. О нём может узнать другой человек — и то лишь
-    /// когда об этом попросили отдельно: без флага notify статус меняется
-    /// только в своём календаре.
-    /// </summary>
-    private async Task RespondAsync(JsonElement payload)
-    {
-        string? Text(string name) => payload.ValueKind == JsonValueKind.Object
-            && payload.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String
-            ? p.GetString() : null;
-        var id = Text("id");
-        void Fail(string message) => Post("respondFailed", new { id, message });
-        var sync = _sync;
-        if (_exchange is null || sync?.Latest is not { } snapshot)
-        {
-            Fail("Exchange недоступен. Проверь подключение в настройках.");
-            return;
-        }
-
-        var target = snapshot.Events.FirstOrDefault(e => e.Key == id);
-        if (target is null || !target.CanRespond)
-        {
-            Log.Warn("Ответ на приглашение: встреча недоступна");
-            Fail("Приглашение изменилось или удалено. Проверь календарь.");
-            return;
-        }
-
-        var answer = Text("response");
-        var kind = answer switch
-        {
-            "accepted" => ResponseKind.Accepted,
-            "tentative" => ResponseKind.Tentative,
-            "declined" => ResponseKind.Declined,
-            _ => ResponseKind.None,
-        };
-        if (kind == ResponseKind.None)
-        {
-            Fail("Выбери ответ на приглашение.");
-            return;
-        }
-
-        var wholeSeries = payload.TryGetProperty("wholeSeries", out var series) &&
-                          series.ValueKind == JsonValueKind.True;
-
-        // Отсутствие поля читается как «не оповещать»: письмо живому человеку
-        // уходит по явному «да», а не потому, что поле потерялось по дороге
-        var notify = payload.TryGetProperty("notify", out var n) &&
-                     n.ValueKind == JsonValueKind.True;
-
-        try
-        {
-            Log.Info($"Отвечаю на приглашение «{target.Subject}»: {answer}"
-                     + (wholeSeries ? " (весь ряд)" : "")
-                     + (notify ? ", с оповещением организатора" : ", без оповещения"));
-            await _exchange.RespondAsync(target.ExternalId, kind, wholeSeries, notify);
-            Log.Info(notify ? "Ответ отправлен организатору" : "Ответ записан в календаре");
-        }
-        catch (Exception e)
-        {
-            Log.Error("Не удалось ответить на приглашение", e);
-            Fail("Exchange не подтвердил ответ. Проверь статус встречи перед повтором.");
-            return;
-        }
-
-        // Запись уже подтверждена. Ошибка последующего чтения не повод повторять ответ.
-        Post("responded", new { id, notify });
-        if (_sync == sync)
-            await sync.RefreshNowAsync(full: wholeSeries || !SyncService.IsNear(target.StartUtc));
     }
 
     private async Task RefreshAsync(SyncService sync)
     {
-        await sync.RefreshNowAsync(full: true);
-        Post("refreshDone", new { ok = sync == _sync && sync.Latest is { Partial: false } });
+        var ok = await RereadAsync(sync, true);
+        Post("refreshDone", new { ok = ok && sync == _sync });
     }
 
     private void ScheduleLocal(string? id, bool atStart, bool enabled = true)
     {
         var meeting = _sync?.Latest?.Events.FirstOrDefault(e => e.Key == id);
-        var ok = meeting is not null && _notifier?.Schedule(meeting, atStart, enabled) == true;
-        Post("localReminderResult", new { id, ok, atStart, enabled, localStarts = _notifier?.LocalStarts });
+        var ok = meeting is not null && !_privacy.Masks(meeting) && _notifier?.Schedule(meeting, atStart, enabled) == true;
+        Post("localReminderResult", new { id, ok, atStart, enabled, localStarts = _privacy.Active ? [] : _notifier?.LocalStarts });
     }
 
     // В уведомлении нет ответов на приглашения. Ссылку берём из свежего снимка.
-    private void OnToastAction(string action, string? argument)
+    private void OnToastAction(string action, string argument, MeetingAlert.Content shown)
     {
         Dispatcher.BeginInvoke(() =>
         {
@@ -1030,13 +735,16 @@ public partial class MainWindow : Window
                     break;
                 default:
                     var meeting = _sync?.Latest?.Events.FirstOrDefault(e => e.Key == argument);
-                    if (action == "join" && meeting?.JoinUrl is { } url)
+                    if (action == "join")
                     {
-                        OpenExternally(url);
+                        if (meeting is not null && MeetingActions.CanJoinAlert(meeting, shown, _privacy, DateTime.UtcNow))
+                            JoinOrChoose([meeting]);
+                        else JoinMessage("Ссылка изменилась или недоступна. Открой встречу заново.");
                         return;
                     }
                     RestoreFromTray();
-                    if (meeting is not null) Post("focusEvent", UiMapper.Event(meeting));
+                    if (meeting is not null) Post("focusEvent", UiMapper.Event(meeting,
+                        _sync?.Latest?.Calendars.FirstOrDefault(c => c.Id == meeting.CalendarId), _privacy));
                     else Post("eventUnavailable");
                     break;
             }
@@ -1047,10 +755,12 @@ public partial class MainWindow : Window
     {
         Dispatcher.BeginInvoke(() =>
         {
+            CheckExpiry();
             TimeZoneInfo.ClearCachedData();      // иначе .NET отдаёт прежнюю зону
             Log.Info($"Часы или зона изменились, теперь {TimeZoneInfo.Local.Id}");
             UpdateDayIcon();                     // могли перевести и через полночь
             if (_sync?.Latest is { } snapshot) SendSnapshot(snapshot);
+            _changes?.Reformat();
         });
     }
 
@@ -1064,6 +774,8 @@ public partial class MainWindow : Window
         var reminders = new DispatcherTimer(TimeSpan.FromSeconds(5), DispatcherPriority.Background,
             (_, _) =>
             {
+                CheckExpiry();
+                TrackAbsence();
                 if (_sync?.Latest is { } snapshot) _notifier?.Check(snapshot.Events);
             }, Dispatcher);
         Closed += (_, _) => reminders.Stop();

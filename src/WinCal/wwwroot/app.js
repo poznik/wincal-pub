@@ -3,7 +3,9 @@
 // ── Мост с приложением ─────────────────────────────────────────────────
 // Принимающая сторона — Bridge.cs и MainWindow.xaml.cs.
 const bridge = window.chrome?.webview;
-const send = (type, payload = null) => bridge?.postMessage({ type, payload });
+const send = (type, payload = null) => {
+  if (privacyUi.permits(type)) bridge?.postMessage({ type, payload });
+};
 
 const $ = id => document.getElementById(id);
 
@@ -11,12 +13,15 @@ const $ = id => document.getElementById(id);
 let calendars = [];
 let events = [];
 let syncSources = [];
+let awaitingSync = false;
+let pendingSync = null;
 let settings = {
   zoom: 1, inspectorPinned: true, sidebarCollapsed: false, secondMonitor: false, hidden: [], minimizeTo: 'tray',
   updateAuto: true, updateEvery: 'day',
   hideMonitorNight: false, expandMonitorHours: false, monitorDayStart: 7, monitorDayEnd: 22,
   orderByCalendar: false, calendarOrder: [],
   filterMonitorCalendars: false, monitorCalendarIds: [],
+  mutedCalendarIds: [],
 };
 
 const MIN_HOUR = 64.75, MAX_HOUR = 104;        // 64.75 — из референса
@@ -33,7 +38,7 @@ let loadedFrom = null, loadedTo = null;
 
 // Слепок содержимого сетки — по нему решаем, нужна ли перерисовка
 let lastSignature = null;
-let pendingRender = true;
+let calendarSignature = null;
 
 const win       = $('window');
 const scroller  = $('scroller');
@@ -65,14 +70,94 @@ const daysBetween = (a, b) => Math.round((startOfDay(a) - startOfDay(b)) / 86400
 function sameDay(a, b) { return startOfDay(a).getTime() === startOfDay(b).getTime(); }
 function shownDate() { const d = new Date(anchorDay); d.setDate(d.getDate() + dayOffset); return d; }
 function isToday() { return dayOffset === 0; }
+function outsideWindow(day) {
+  return (loadedFrom && day < startOfDay(loadedFrom)) || (loadedTo && day >= loadedTo);
+}
+const RANGE_ERROR = 'Выбери время в загруженном периоде календаря';
+function outsideInterval(start, end) {
+  return (loadedFrom && start < loadedFrom) || (loadedTo && end > loadedTo);
+}
 
 const hhmm = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const minutesOf = d => d.getHours() * 60 + d.getMinutes();
 const y = minutes => minutes / 60 * HOUR;
 
+// Единственная запись в работе. Ключ встречи может измениться при сохранении,
+// поэтому ответ сопоставляется с запросом по отдельному одноразовому номеру.
+const replyTo = new Map([
+  ['createResult', 'createEvent'], ['deleteResult', 'deleteEvent'],
+  ['updateResult', 'updateEvent'], ['moveResult', 'moveEvent'], ['copyResult', 'copyEvent'],
+  ['remindersResult', 'setReminders'], ['responded', 'respond'], ['respondFailed', 'respond'],
+]);
+let activeWrite = null;
+const writing = (type, id) => activeWrite?.type === type && (id === undefined || activeWrite.id === id);
+
+// При сбое перечитывания последняя достоверная встреча остаётся занятой.
+// Старую версию больше нельзя открывать, повторно менять или удалять.
+const waitingForRead = new Map();
+const READ_PENDING = 'Изменение сохранено. Жду обновления календаря.';
+const awaitingRead = e => !!e && !!e.revision && waitingForRead.get(e.id)?.revision === e.revision;
+function readPendingMessage(event = null) {
+  const uncertain = event ? waitingForRead.get(event.id)?.partial : [...waitingForRead.values()].some(item => item.partial);
+  return uncertain ? 'Результат переноса не подтверждён. Обнови оба календаря.' : READ_PENDING;
+}
+
+const readAfter = (s, since, full) => s && !s.failed && (
+  Date.parse(s.fullSuccessStartedUtc ?? s.fullSuccessUtc) >= since ||
+  (!full && Date.parse(s.lastSuccessStartedUtc ?? s.lastSuccessUtc) >= since));
+
+function protectOriginal(operation, result) {
+  if (operation.type === 'copyEvent' || !operation.id || !operation.revision) return;
+  const since = Date.parse(result.pendingSinceUtc) || Date.now();
+  if (result.partial) {
+    // Удаление могло пройти, а повторное чтение — нет. Защищаем только
+    // прежнюю версию, если она осталась в снимке и источник её не подтвердил.
+    const source = syncSources.find(s => s.group === operation.group);
+    if (result.sourceId || readAfter(source, since, true) ||
+        !events.some(e => e.id === operation.id && e.revision === operation.revision)) return;
+  } else if (!result.ok || result.id || result.awaitingSync === false) return;
+  waitingForRead.set(operation.id, { ...operation, savedAt: since, partial: !!result.partial,
+    full: result.partial || result.pendingFull !== false });
+  if (selectedId === operation.id && !editing) clearSelection();
+}
+
+function busyWriting() {
+  if (!activeWrite) return false;
+  toast('Дождись завершения текущего изменения');
+  return true;
+}
+
+function write(type, payload) {
+  if (privacyUi.active || busyWriting()) return false;
+  const operationId = crypto.randomUUID();
+  const target = events.find(e => e.id === payload.id);
+  activeWrite = { type, id: payload.id, operationId, revision: payload.revision,
+    group: calendars.find(c => c.id === target?.calendarId)?.group };
+  send(type, { ...payload, operationId });
+  return true;
+}
+
 // ── Приём сообщений ────────────────────────────────────────────────────
 bridge?.addEventListener('message', e => {
   const { type, payload } = e.data ?? {};
+  const operation = activeWrite;
+  if (replyTo.has(type)) {
+    if (!operation || operation.type !== replyTo.get(type) || operation.operationId !== payload?.operationId) return;
+    activeWrite = null;
+    if (payload.ok) {
+      awaitingSync = !!payload.awaitingSync;
+      pendingSync = awaitingSync ? {
+        since: Date.parse(payload.pendingSinceUtc) || Date.now(),
+        full: !!payload.pendingFull, groups: payload.pendingGroups ?? [],
+      } : null;
+    }
+    protectOriginal(operation, payload);
+    planner.render();
+    if (privacyUi.finishSuspendedWrite(payload)) return;
+    if (transferUi.finish(payload)) return;
+  }
+  if (privacyUi.active && ['accounts', 'showUpdates', 'accountsResult', 'meetingSettings',
+    'localReminderResult', 'previewFailed', 'changes', 'invitationDetails'].includes(type)) return;
   switch (type) {
     // Кнопка разворачивания объявлена неклиентской областью, поэтому :hover
     // до неё не доходит — подсветку включает приложение
@@ -87,17 +172,48 @@ bridge?.addEventListener('message', e => {
       document.body.classList.toggle('no-mica', !payload?.mica);
       break;
     case 'settings': applySettings(payload); break;
+    case 'busyIntervals': planner.busyIntervals(payload); break;
+    case 'weekReport': if (weekShown()) weekUi.receive(payload); break;
+    case 'searchResults': if (!privacyUi.active) searchUi.receive(payload); break;
+    case 'changes': changesUi.receive(payload); planner.render(); break;
+    case 'invitationDetails': invitationsUi.receive(payload); break;
+    case 'transferPreview': transferUi.receive(payload); break;
+    case 'privacy': privacyUi.apply(payload); break;
+    case 'meetingSettings': meetingSettings.apply(payload); break;
+    case 'chooseMeeting':
+      if (privacyUi.permits('joinMeeting')) joinUi.choose(payload.events);
+      break;
+    case 'joinUnavailable': toast(payload.message); break;
     case 'updateStatus': showUpdate(payload); break;
     case 'state':    applyState(payload); break;
+    case 'resetSession': resetSession(); break;
     case 'localReminderResult': planner.reminderResult(payload); break;
     case 'previewFailed': toast('Не удалось показать пример уведомления'); break;
-    case 'refreshDone': planner.refreshDone(payload?.ok); break;
-    case 'focusEvent': planner.focus(payload); break;
+    case 'refreshDone':
+      planner.refreshDone(payload?.ok);
+      invitationsUi.refreshDone(payload?.ok);
+      break;
+    case 'focusEvent': if (!transferUi.opened && !$('notify-overlay').open) planner.focus(payload); break;
     case 'eventUnavailable': toast('Встреча больше недоступна'); break;
     case 'syncStatus': {
       const sources = payload?.sources ?? [];
       const changed = sources.map(s => s.group).join() !== syncSources.map(s => s.group).join();
       syncSources = sources;
+      const grouped = privacyUi.mode === 'maximum';
+      if (pendingSync && sources.length) {
+        const { groups, since, full } = pendingSync;
+        const affected = grouped || !groups.length ? sources : groups.map(g => sources.find(s => s.group === g));
+        if (affected.every(s => readAfter(s, since, full))) {
+          pendingSync = null;
+          awaitingSync = false;
+        }
+      }
+      // Дальняя встреча ждёт именно полного опроса её источника.
+      for (const [id, saved] of waitingForRead) {
+        const source = sources.find(s => s.group === (grouped ? 'Календари' : saved.group));
+        if (readAfter(source, saved.savedAt, saved.full))
+          waitingForRead.delete(id);
+      }
       if (changed) renderCalendars();
       else updateSyncLabels();
       planner.render();
@@ -105,8 +221,7 @@ bridge?.addEventListener('message', e => {
     }
     case 'respondFailed':
     case 'responded': {
-      const id = payload?.id ?? selectedId;
-      responding.delete(id);
+      const id = operation.id;
       if (id === selectedId) $('my-status')?.classList.remove('status-sending');
       if (type === 'respondFailed')
         toast(payload?.message || 'Не удалось ответить на приглашение');
@@ -115,6 +230,10 @@ bridge?.addEventListener('message', e => {
     }
 
     case 'accounts': openAccounts(payload); break;
+    case 'notificationScreens':
+      notificationScreens = payload?.screens ?? [];
+      if (accountsOverlay.classList.contains('open')) showNotificationScreens();
+      break;
     case 'showUpdates':
       if (!accountsOverlay.classList.contains('open')) openAccounts(payload);
       showSettingsSection('updates');
@@ -122,7 +241,7 @@ bridge?.addEventListener('message', e => {
 
     case 'accountsResult':
       accountsBusy(false);
-      if (payload?.ok && payload?.close) accountsOverlay.classList.remove('open');
+      if (payload?.ok && payload?.close) closeAccounts();
       else if (payload?.ok) {
         $('acc-ok').textContent = payload?.message ?? 'Подключение работает';
         $('acc-ok').style.display = '';
@@ -132,22 +251,16 @@ bridge?.addEventListener('message', e => {
       }
       break;
 
-    // Окно закрываем только после подтверждения: иначе непонятно, создалось
-    // ли событие на самом деле. Заготовка остаётся на сетке до тех пор, пока
-    // не придёт настоящее событие — так место не «мигает» пустотой.
     case 'deleteResult':
+      applyDeletingMarks();
+      $('delete-cancel').disabled = false;
+      $('delete-scope').disabled = false;
       if (payload?.ok) {
         deleteOverlay.classList.remove('open');
-        if (deleteTarget) deletingIds.delete(deleteTarget.id);
-        if (editing?.id === deleteTarget?.id) editing = null;
         deleteTarget = null;
-        clearSelection();
-        applyInspectorVisibility();
+        if (selectedId === operation.id) clearSelection();
       } else {
-        // Не удалилось — возвращаем блоку обычный вид
-        if (deleteTarget) markDeleting(deleteTarget.id, false);
-        $('delete-confirm').disabled = false;
-        $('delete-confirm').textContent = 'Удалить';
+        showDeleteScope();
         $('delete-error').textContent = payload?.message ?? 'Не удалось удалить событие';
         $('delete-error').style.display = '';
       }
@@ -157,28 +270,76 @@ bridge?.addEventListener('message', e => {
       finishEdit(payload);
       break;
 
-    case 'moveResult':
-      finishRelocate(payload);
-      break;
-
     case 'remindersResult':
-      finishReminders(payload);
+      finishReminders(payload, operation.id);
       break;
 
     case 'createResult':
-      creating = false;
       resetSaveButton();
+      hideGhost();
       if (payload?.ok) {
         overlay.classList.remove('open');
-        awaitingCreated = true;
+        if (monitor.active) relayout();
+        toast('Событие создано');
       } else {
-        hideGhost();
         $('new-error').textContent = payload?.message ?? 'Не удалось создать событие';
         $('new-error').style.display = '';
       }
       break;
   }
 });
+
+// После смены учётки старые карточки и черновики больше нельзя отправить.
+// Номер операции защищает новую сессию от запоздалого ответа предыдущей.
+function resetSession() {
+  privacyUi.reset();
+  activeWrite = pendingSync = null;
+  awaitingSync = false;
+  waitingForRead.clear();
+  clearDisplay(false);
+  renderDay();
+}
+
+// Смена режима приватности очищает те же данные на экране, но не отменяет
+// уже отправленную запись и ожидание свежего снимка от сервера.
+function clearDisplay(keepDraft = true) {
+  weekUi.reset();
+  searchUi.reset();
+  transferUi.reset();
+  editing = pendingEdit = pendingReminders = null;
+  clearTimeout(toastTimer);
+  moveDrag = deleteTarget = newEventDate = null;
+  openUpdates = false;
+  joinUi.reset();
+  meetingSettings.reset(keepDraft);
+  closeAccounts();
+  monitor.toggleCalendars(false);
+  hideGhost();
+  ghost.style.removeProperty('--c');
+  ghost.style.removeProperty('--bg');
+  resetSaveButton();
+  document.querySelectorAll('.overlay.open, .context-menu.open, .picker.open, .toast.open')
+    .forEach(el => el.classList.remove('open'));
+  for (const id of ['new-calendar', 'default-calendar', 'event-move-list', 'calendar-order', 'ghost',
+    'monitor-calendars', 'notification-calendars', 'delete-what', 'scope-what', 'edit-notify-what', 'toast',
+    'new-error', 'new-reminder', 'new-when', 'slot-warning', 'delete-error', 'acc-error', 'acc-ok', 'insp-status'])
+    $(id).replaceChildren();
+  for (const id of ['new-calendar', 'new-reminder', 'default-calendar']) delete $(id).dataset.value;
+  accountsOverlay.querySelectorAll('input[type="text"]').forEach(input => { input.value = ''; });
+  updatePasswordHints();
+  $('scope-note').textContent = SCOPE_NOTE;
+  $('new-subject').value = $('new-start').value = $('new-end').value = '';
+  $('new-next-day').checked = false;
+  $('new-end-label').textContent = 'Окончание на следующий день';
+  calendars = [];
+  events = [];
+  syncSources = [];
+  loadedFrom = loadedTo = lastSignature = calendarSignature = null;
+  planner.reset();
+  monitor.render(false, '');
+  clearSelection();
+  renderCalendars();
+}
 
 function applySettings(s) {
   if (!s) return;
@@ -190,6 +351,7 @@ function applySettings(s) {
     settings.monitorDayEnd = 22;
   }
   if (visibilityChanged) { renderCalendars(); renderEvents(); }
+  if (accountsOverlay.classList.contains('open')) showNotificationSettings();
   setView(settings.secondMonitor ? 'monitor' : 'day');
 }
 
@@ -216,11 +378,9 @@ function applySidebar(collapsed) {
 }
 
 function applyState(s) {
+  s = privacyUi.snapshot(s);
   planner.receive(s);
-  // Пришли свежие данные после создания — заготовку можно убирать, её место
-  // занял настоящий блок
-  if (awaitingCreated) { awaitingCreated = false; hideGhost(); }
-
+  const previous = events;
   loadedFrom = s?.loadedFrom ? new Date(s.loadedFrom) : null;
   loadedTo = s?.loadedTo ? new Date(s.loadedTo) : null;
   calendars = s?.calendars ?? [];
@@ -236,37 +396,72 @@ function applyState(s) {
     }
     return { ...e, start, end };
   });
-  // Сетку пересобираем только когда данные действительно изменились: снимок
-  // приходит каждую минуту, а перерисовка сбрасывает наведение и подсветку.
+  joinUi.reconcile(events, s?.monitorEvents);
+  transferUi.reconcile();
+  invitationsUi.reconcile();
+  const sidebar = JSON.stringify(calendars);
+  if (calendarSignature !== sidebar) {
+    calendarSignature = sidebar;
+    renderCalendars();
+    if (accountsOverlay.classList.contains('open')) {
+      fillDefaultCalendar();
+      if (!$('calendar-order').parentElement.hidden) showCalendarOrder();
+      if (!$('monitor-calendars').parentElement.hidden) showMonitorSettings();
+      if (!$('notification-mode').parentElement.hidden) showNotificationSettings();
+    }
+    if (overlay.classList.contains('open') && !writing('createEvent'))
+      refreshCalendarChoice($('new-calendar'));
+    if (editing && !writing('updateEvent')) refreshCalendarChoice($('edit-calendar'), editing.event.calendarId);
+  }
+  $('out-of-range').style.display = outsideWindow(shownDate()) ? '' : 'none';
+
+  // Сдвиг границ опроса и обновление темы не меняют геометрию сетки.
+  // На открытой дате сравниваем только видимые события.
+  const visible = visibleEvents();
   const signature = JSON.stringify([
-    loadedFrom, loadedTo,
-    events.map(e => [e.id, e.subject, e.response, e.calendarId, e.startLocal, e.endLocal,
+    isoLocal(shownDate()),
+    visible.map(e => [e.id, e.response, e.calendarId, e.startLocal, e.endLocal,
                      e.location, e.allDay, e.recurring]),
     calendars.map(c => [c.id, c.color]),
   ]);
   const changed = signature !== lastSignature;
   lastSignature = signature;
 
-  renderCalendars();
-  if (accountsOverlay.classList.contains('open')) {
-    if (!$('calendar-order').parentElement.hidden) showCalendarOrder();
-    if (!$('monitor-calendars').parentElement.hidden) showMonitorSettings();
-  }
-  if (changed || pendingRender) { pendingRender = false; renderDay(); }
+  if (changed) relayout(null, renderEvents(visible, true));
   else {
-    reconcileSelection();
-    relayout();
+    reconcileSelection(visible);
+    const old = new Map(previous.map(e => [e.id, e.subject]));
+    const renamed = visible.filter(e => e.subject !== old.get(e.id));
+    if (renamed.length) updateSubjects(renamed);
   }
   planner.afterState();
+  privacyUi.afterState();
+  if (weekShown()) weekUi.render(shownDate());
+  searchUi.snapshot();
+}
+
+function updateSubjects(renamed) {
+  const byId = new Map(renamed.map(e => [e.id, e.subject]));
+  const changed = [];
+  for (const card of document.querySelectorAll('#events .ev, #allday-items .ev')) {
+    const subject = byId.get(card.dataset.id);
+    if (subject === undefined) continue;
+    card.querySelector('.ev-title').textContent = subject;
+    if (!card.classList.contains('allday-item')) {
+      card.title = card.title.split('\n', 1)[0] + '\n' + subject;
+      changed.push(card);
+    }
+  }
+  fitEventTitles(changed);
 }
 
 function saveSettings() { send('saveSettings', settings); }
 
 // ── Выбор календаря ────────────────────────────────────────────────────
 // Календарь всюду показывается одинаково: цветной кубик и подпись
-// «Exchange/Название» или «Apple/Название» — чтобы было видно, куда попадёт
+// с источником и названием — чтобы было видно, куда попадёт
 // событие, ещё до раскрытия списка.
-const calendarGroup = c => (c.group === 'Exchange' ? 'Exchange' : 'Apple');
+const calendarGroup = c => c.group === 'iCloud' ? 'Apple' : c.group;
 
 const cube = color => `<span class="cube" style="background:${esc(color)}"></span>`;
 
@@ -301,7 +496,7 @@ function renderPicker(el, items, value, { allowEmpty = false } = {}) {
     : '';
 
   el.innerHTML = `
-    <button type="button" class="picker-value">${calendarLabel(current) || calendarLabel(null)}</button>
+    <button type="button" class="picker-value">${current || allowEmpty ? calendarLabel(current) : 'Выбери календарь'}</button>
     <div class="picker-menu">${empty}${options}</div>`;
 
   el.querySelector('.picker-value').addEventListener('click', e => {
@@ -321,6 +516,17 @@ function renderPicker(el, items, value, { allowEmpty = false } = {}) {
 
 const pickerValue = el => el.dataset.value || '';
 
+function calendarChoices(original) {
+  return calendars.filter(c => c.id === original || c.canCreate !== false);
+}
+
+function refreshCalendarChoice(el, original = null) {
+  const items = calendarChoices(original);
+  const choice = items.some(c => c.id === pickerValue(el)) ? pickerValue(el) : null;
+  renderPicker(el, items, choice);
+  if (original) syncAttendeesCard();
+}
+
 // Клик мимо закрывает раскрытый список
 addEventListener('click', e => {
   if (!e.target.closest('.picker')) document.querySelectorAll('.picker.open')
@@ -335,6 +541,11 @@ function renderCalendars() {
   const box = $('cal-groups');
   const focused = box.contains(document.activeElement) && document.activeElement.dataset.cal;
   box.innerHTML = '';
+  if (privacyUi.mode === 'maximum') {
+    $('inbox-count').textContent = '';
+    updateSyncLabels();
+    return;
+  }
 
   for (const group of ['iCloud', 'Exchange']) {
     const items = calendars.filter(c => c.group === group);
@@ -508,6 +719,7 @@ function renderYear() {
 }
 
 const yearShown = () => document.body.classList.contains('year-view');
+const weekShown = () => document.body.classList.contains('week-view');
 
 function setView(view) {
   document.querySelectorAll('[data-view]').forEach(button => {
@@ -515,18 +727,22 @@ function setView(view) {
     button.setAttribute('aria-pressed', String(button.dataset.view === view));
   });
   document.body.classList.toggle('year-view', view === 'year');
+  if (weekShown() && view !== 'week') weekUi.reset();
+  document.body.classList.toggle('week-view', view === 'week');
   monitor.switchTo(view === 'monitor');
   applySidebar(monitor.active || settings.sidebarCollapsed);
   applyInspectorVisibility();
   planner.render();
   if (yearShown()) renderYear();
+  else if (weekShown()) weekUi.render(shownDate());
   else relayout();
 }
 
 document.querySelectorAll('[data-view]').forEach(button => {
   button.addEventListener('click', () => {
     const view = button.dataset.view;
-    if (view !== 'year' && settings.secondMonitor !== (view === 'monitor')) {
+    if (view === 'week' && editing) { toast('Сначала заверши правку встречи'); return; }
+    if ((view === 'day' || view === 'monitor') && settings.secondMonitor !== (view === 'monitor')) {
       settings.secondMonitor = view === 'monitor';
       saveSettings();
     }
@@ -535,6 +751,7 @@ document.querySelectorAll('[data-view]').forEach(button => {
 });
 
 function showDayView() {
+  if (weekShown()) setView('day');
   if (yearShown()) setView(settings.secondMonitor ? 'monitor' : 'day');
 }
 
@@ -551,12 +768,7 @@ $('year-months').addEventListener('click', e => {
 
 // ── День ───────────────────────────────────────────────────────────────
 function renderDay() {
-  pendingRender = false;
   const d = shownDate();
-  if (awaitingCreated && newEventDate !== isoLocal(d)) {
-    awaitingCreated = false;
-    hideGhost();
-  }
   $('day-title').innerHTML =
     `<b>${d.getDate()} ${MONTHS[d.getMonth()]}</b> <span>${d.getFullYear()} г.</span>`;
   $('day-title').classList.toggle('this-year', d.getFullYear() === new Date().getFullYear());
@@ -567,20 +779,20 @@ function renderDay() {
   renderMini($('mini-grid'), d);
   if (monitor.active) monitor.selectDay(d);
   renderHours();
-  renderEvents();
+  const segments = renderEvents(visibleEvents(), true);
 
   // Год смотрит на ту же дату: листание мини-календаря меняет и его
   if (yearShown()) renderYear();
 
-  const outside = loadedFrom && loadedTo && (d < loadedFrom || d > loadedTo);
-  $('out-of-range').style.display = outside ? '' : 'none';
+  $('out-of-range').style.display = outsideWindow(d) ? '' : 'none';
 
   grid.classList.toggle('today', isToday());
   if (!monitor.active && isToday()) autoCenter = true;
-  relayout();
+  relayout(null, segments);
 
   // Дата локальная: toISOString отдаёт UTC и в зоне UTC+4 уводит на сутки назад
   send('selectDay', { date: isoLocal(d) });
+  if (weekShown()) weekUi.render(d);
 }
 
 function renderHours() {
@@ -693,8 +905,7 @@ const eventSizes = new ResizeObserver(entries => {
   fitEventTitles(entries.map(e => e.target));
 });
 
-function renderEvents() {
-  const visible = visibleEvents();
+function renderEvents(visible = visibleEvents(), deferLayout = false) {
   reconcileSelection(visible);
   const segments = layout(timedSegments(visible));
   monitor.setDayEvents(segments);
@@ -736,10 +947,10 @@ function renderEvents() {
   }
 
   renderAllDay(visible.filter(e => e.allDay));
-  positionEvents(segments);
-  markPast();
-  applyDeletingMarks();
+  if (!deferLayout) { positionEvents(segments); markPast(); }
+  if (writing('deleteEvent') || writing('moveEvent')) applyDeletingMarks();
   planner.render();
+  return segments;
 }
 
 function renderAllDay(list) {
@@ -796,7 +1007,9 @@ function layout(list) {
       }
       // Начинаем справа от встреч более высокого приоритета. Они могут
       // начинаться позже текущей, поэтому проверяем обе границы.
-      let col = 0;
+      // При одновременном начале уже проверенные колонки всё ещё заняты.
+      const previous = cluster[i - 1];
+      let col = !firstOfRank && previous && +previous.start === +e.start ? previous._col : 0;
       for (let j = 0; j < firstOfRank; j++) {
         const other = cluster[j];
         if (other.end > e.start && other.start < e.end) col = Math.max(col, other._col + 1);
@@ -807,11 +1020,14 @@ function layout(list) {
       e._col = col;
       width = Math.max(width, col + 1);
     }
+    const columns = Array.from({ length: width }, () => []);
+    for (const e of cluster) columns[e._col].push(e);
     for (const e of cluster) {
       e._cols = width;
       // Сколько колонок занять на втором мониторе, если справа никто не мешает.
-      e._span = Math.min(width, ...cluster.filter(o => o._col > e._col && o.start < e.end && o.end > e.start)
-        .map(o => o._col)) - e._col;
+      let right = e._col + 1;
+      while (right < width && !columns[right].some(o => o.start < e.end && o.end > e.start)) right++;
+      e._span = right - e._col;
     }
   }
 
@@ -822,11 +1038,10 @@ function positionEvents(segments = layout(timedSegments(visibleEvents()))) {
   const daytime = monitor.active && !settings.expandMonitorHours;
   const from = daytime ? monitor.firstHour() * 60 : 0;
   const to = daytime ? monitor.endHour() * 60 : 1440;
-  // Раскладку пересчитываем здесь, а не только при перерисовке: объекты
-  // событий пересоздаются на каждом обновлении данных, и без этого блок мог
-  // остаться во всю ширину, спрятав под собой соседний.
+  // Для каждой карточки ищем сегмент один раз по ключу, независимо от их порядка.
+  const byId = new Map(segments.map(e => [e.id, e]));
   layer.querySelectorAll('.ev').forEach(el => {
-    const e = segments.find(x => x.id === el.dataset.id);
+    const e = byId.get(el.dataset.id);
     if (!e) return;
     const h = boxHeight(e);
     const width = 100 / (e._cols || 1);
@@ -858,6 +1073,8 @@ function select(id) {
   // Пока открыта правка, панель занята формой: случайный клик по сетке не
   // должен стирать набранное. Выйти можно «Отменой» или сохранением
   if (editing) return;
+  const item = id && events.find(e => e.id === id);
+  if (awaitingRead(item)) { toast(readPendingMessage(item)); return; }
   planner.onSelect(id);
   const event = id ? visibleEvents().find(e => e.id === id) : null;
   selectedId = event?.id ?? null;
@@ -879,7 +1096,10 @@ function reconcileSelection(visible = visibleEvents()) {
   // Меню тоже хранит ссылку на созвон из старого снимка.
   if (eventMenu.classList.contains('open') && deleteTarget) {
     const current = visible.find(e => e.id === deleteTarget.id);
-    if (!current || current.joinUrl !== deleteTarget.joinUrl || current.canRespond !== deleteTarget.canRespond)
+    if (!current || current.joinUrl !== deleteTarget.joinUrl || current.canRespond !== deleteTarget.canRespond ||
+        current.revision !== deleteTarget.revision || current.canDelete !== deleteTarget.canDelete ||
+        current.canEdit !== deleteTarget.canEdit || current.recurring !== deleteTarget.recurring ||
+        current.canMove !== deleteTarget.canMove || current.canCopy !== deleteTarget.canCopy)
       eventMenu.classList.remove('open');
     else deleteTarget = current;
   }
@@ -888,7 +1108,7 @@ function reconcileSelection(visible = visibleEvents()) {
   if (!event) {
     // При переносе новый ключ приходит после снимка. Пока ждём его,
     // не оставляем старые ссылки и кнопки на экране.
-    if (remindersSaving === selectedId || relocatingIds.has(selectedId)
+    if (writing('setReminders', selectedId) || writing('moveEvent', selectedId)
         || (moveDrag?.phase === 'saving' && moveDrag.id === selectedId)) {
       renderInspector(null);
     } else clearSelection();
@@ -903,6 +1123,7 @@ function renderInspector(e) {
   const status = $('insp-status');
   const bar = $('insp-edit');
 
+  body.inert = false;
   body.classList.remove('edit-form');
   bar.style.display = e?.canEdit ? '' : 'none';
   bar.innerHTML = e?.canEdit ? `<button id="edit-open">Изменить</button>` : '';
@@ -922,6 +1143,7 @@ function renderInspector(e) {
   if (e.location && e.location !== e.joinUrl)
     parts.push(`<div class="card"><div class="field-label">Место</div>
       <div class="field-text">${esc(e.location)}</div></div>`);
+  if (!e.masked) parts.push(joinUi.materials(e));
 
   const last = e.allDay ? new Date(e.end.getTime() - 1) : e.end;
   const spansDays = !sameDay(e.start, last);
@@ -929,7 +1151,7 @@ function renderInspector(e) {
   const rows = [`<div class="row"><span>${esc(longDate(e.start))}</span><span>${when}</span></div>`];
   if (spansDays) rows.push(`<div class="row"><span>${esc(longDate(last))}</span><span>${e.allDay ? 'включительно' : hhmm(e.end)}</span></div>`);
   if (e.recurrenceText) rows.push(`<div class="row"><span>Повтор: ${esc(e.recurrenceText)}</span></div>`);
-  rows.push(...reminderRows(e));
+  if (!e.masked) rows.push(...reminderRows(e));
   parts.push(`<div class="card">${rows.join('')}</div>`);
 
   if (e.attendees?.length) {
@@ -938,23 +1160,21 @@ function renderInspector(e) {
   if (e.body && e.body.trim() !== e.joinUrl) {
     parts.push(`<div class="card">
       <div class="field-label">Описание</div>
-      <div class="field-text body">${linkify(e.body)}</div>
+      <div class="field-text body">${esc(e.body)}</div>
     </div>`);
   }
 
   body.innerHTML = parts.join('');
   planner.render();
-  body.querySelectorAll('.link').forEach(a =>
-    a.addEventListener('click', ev => { ev.preventDefault(); send('openLink', a.getAttribute('href')); }));
   bindReminders(e);
-  if (remindersSaving === e.id)
+  if (writing('setReminders', e.id))
     body.querySelectorAll('.rem-pick').forEach(p => p.classList.add('rem-saving'));
 
   // «Мой статус» есть только у встреч Exchange с приглашением
   status.style.display = e.canRespond ? '' : 'none';
   if (e.canRespond) {
     status.innerHTML = statusBar(e);
-    $('my-status').classList.toggle('status-sending', responding.has(e.id));
+    $('my-status').classList.toggle('status-sending', writing('respond', e.id));
     bindStatusMenu();
   }
 }
@@ -988,43 +1208,54 @@ const badge = (kind, size = 14) => {
 };
 
 function statusBar(e) {
-  const choices = ['accepted', 'tentative', 'declined']
-    .map(kind => `<button data-response="${kind}">${badge(kind, 15)}${RESPONSE_LABEL[kind]}</button>`)
+  const choices = attr => ['accepted', 'tentative', 'declined']
+    .map(kind => `<button data-${attr}="${kind}">${badge(kind, 15)}${RESPONSE_LABEL[kind]}</button>`)
     .join('');
-
   return `<div class="status-row">
       <span class="lbl">Мой статус:</span>
-      <span class="status-pick" id="my-status">
-        ${badge(e.response)}
-        ${RESPONSE_LABEL[e.response] ?? 'Нет ответа'} ⌄
-        <div class="status-menu" id="status-menu">${choices}</div>
-      </span>
+      <div class="response-picker">
+        <button class="status-pick" id="my-status" aria-controls="status-menu" aria-expanded="false">
+          ${badge(e.response)}${RESPONSE_LABEL[e.response] ?? 'Нет ответа'} ⌄
+        </button>
+        <div class="status-menu" id="status-menu">
+          ${e.recurring ? '<small>Только эта дата</small>' : ''}
+          ${choices('response')}
+          ${e.recurring ? '<small>Весь ряд</small>' + choices('response-series') : ''}
+        </div>
+      </div>
     </div>`;
 }
 
-/** Выбор ответа на приглашение. Дальше спрашиваем, оповещать ли организатора. */
 function bindStatusMenu() {
-  const pick = $('my-status');
-  const menu = $('status-menu');
-  if (!pick || !menu) return;
-
-  pick.addEventListener('click', e => {
-    if (e.target.closest('button')) return;
-    menu.classList.toggle('open');
+  const pick = $('my-status'), menu = $('status-menu');
+  const show = on => {
+    menu.classList.toggle('open', on);
+    pick.setAttribute('aria-expanded', String(on));
+  };
+  pick.addEventListener('click', () => {
+    show(!menu.classList.contains('open'));
+    if (menu.classList.contains('open')) menu.querySelector('button').focus();
   });
-
-  menu.querySelectorAll('button').forEach(button => {
-    button.addEventListener('click', () => {
-      menu.classList.remove('open');
-      const target = events.find(x => x.id === selectedId);
-      if (target) askNotify({ id: selectedId, response: button.dataset.response }, target);
-    });
+  pick.parentElement.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || !menu.classList.contains('open')) return;
+    e.stopPropagation();
+    show(false);
+    pick.focus();
+  });
+  menu.addEventListener('click', e => {
+    const button = e.target.closest('button');
+    if (!button) return;
+    show(false);
+    pick.focus();
+    invitationsUi.open(events.find(x => x.id === selectedId),
+      button.dataset.responseSeries ?? button.dataset.response, 'responseSeries' in button.dataset);
   });
 }
 
-// Клик мимо меню закрывает его
 addEventListener('click', e => {
-  if (!e.target.closest('#my-status')) $('status-menu')?.classList.remove('open');
+  if (e.target.closest('.response-picker')) return;
+  $('status-menu')?.classList.remove('open');
+  $('my-status')?.setAttribute('aria-expanded', 'false');
 }, true);
 
 function longDate(d) {
@@ -1039,7 +1270,6 @@ function longDate(d) {
 const REMINDER_CHOICES = [0, 5, 10, 15, 30, 60, 120, 1440, 2880];
 const MAX_REMINDERS = 5;     // в iCloud их сколько угодно, но в панели хватит пяти
 let pendingReminders = null; // {id, reminders} — ждёт ответа «весь ряд или эту»
-let remindersSaving = null;  // ключ события, чьи напоминания сейчас сохраняются
 
 /** «15 мин», «1 ч 30 мин», «2 дня» — как в уведомлении. */
 function reminderSpan(minutes) {
@@ -1124,29 +1354,28 @@ function bindReminders(e) {
 }
 
 function changeReminders(e, reminders) {
+  if (busyWriting()) return;
   const same = reminders.length === (e.reminders ?? []).length
     && reminders.every((m, i) => m === e.reminders[i]);
   if (same) return;
 
-  pendingReminders = { id: e.id, reminders };
+  pendingReminders = { id: e.id, revision: e.revision, reminders };
   if (e.recurring) askScope(e, 'Поменяется только напоминание — остальное в событии останется как было.');
   else sendReminders(false);
 }
 
 function sendReminders(wholeSeries) {
   if (!pendingReminders) return;
-  send('setReminders', { ...pendingReminders, wholeSeries });
-  remindersSaving = pendingReminders.id;
+  const sent = write('setReminders', { ...pendingReminders, wholeSeries });
   pendingReminders = null;
+  if (!sent) return;
 
   // Приглушаем строки до ответа, в том числе при смене ключа события.
   document.querySelectorAll('#insp-body .rem-pick').forEach(p => p.classList.add('rem-saving'));
 }
 
 /** Ответ приложения. К этому моменту календарь уже перечитан. */
-function finishReminders(result) {
-  const id = remindersSaving;
-  remindersSaving = null;
+function finishReminders(result, id) {
   if (!result?.ok) toast(result?.message ?? 'Не удалось изменить напоминание');
   if (editing || selectedId !== id) return;
   // В Exchange у встречи после правки новый ключ — его присылает приложение
@@ -1171,7 +1400,8 @@ const isExchangeCalendar = id => id.startsWith('exchange:');
 const isEmail = s => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 const localStamp = (date, time) => `${date}T${time}:00`;
 
-function openEdit(e) {
+function openEdit(e, draftEdit = null) {
+  if (privacyUi.active || busyWriting() || moveDrag) return;
   // Состав правится по адресам; участника без адреса ни оставить, ни убрать
   // осознанно нельзя, поэтому такой список только показываем
   const attendees = (e.attendees ?? []).map(a => ({ ...a }));
@@ -1184,10 +1414,9 @@ function openEdit(e) {
   planner.render();
   $('panel-scroll').scrollTop = 0;
 
-  const hasPeople = attendees.some(a => !a.organizer);
-  const calendarLock = e.recurring
-    ? 'Ряд переносится целиком — правой кнопкой, «В календарь».'
-    : hasPeople ? 'Встречу с участниками в другой календарь не перенести.' : '';
+  const calendarLock = attendees.length ? 'Встречи с участниками нельзя переносить или копировать.'
+    : !transferUi.allowed(e) ? 'Для этой встречи смена календаря недоступна.'
+    : e.recurring ? 'Для всего ряда выбери другой календарь в контекстном меню встречи.' : '';
   const truncated = (e.body?.length ?? 0) > BODY_LIMIT;
 
   const body = $('insp-body');
@@ -1231,16 +1460,26 @@ function openEdit(e) {
   $('edit-end-date').value = isoLocal(e.end);
   $('edit-end-time').value = hhmm(e.end);
   $('edit-body').value = e.body ?? '';
+  // Поля HTML сами нормализуют переносы строк и показывают время без секунд.
+  // Сравниваем с тем, что было в форме, а не с исходным текстом сервера.
+  editing.initial = editFields();
+  if (draftEdit) {
+    editing.attendees = draftEdit.attendees;
+    for (const [id, value] of Object.entries(draftEdit.fields)) $(id).value = value;
+  }
 
   // Свой календарь в списке есть всегда, даже если писать в него нельзя
-  const options = calendars.filter(c => c.canCreate !== false || c.id === e.calendarId);
-  renderPicker($('edit-calendar'), options, e.calendarId);
+  const options = calendarChoices(e.calendarId);
+  const choice = draftEdit?.calendar ?? e.calendarId;
+  renderPicker($('edit-calendar'), options, options.some(c => c.id === choice) ? choice : null);
+  $('edit-calendar').inert = !!calendarLock;
   $('edit-calendar').addEventListener('change', syncAttendeesCard);
 
   // Сдвиг начала тянет за собой окончание — длительность встречи сохраняется
   let length = e.end - e.start;
   const readStart = () => new Date(localStamp($('edit-start-date').value, $('edit-start-time').value));
   const readEnd = () => new Date(localStamp($('edit-end-date').value, $('edit-end-time').value));
+  if (draftEdit && readEnd() > readStart()) length = readEnd() - readStart();
   for (const id of ['edit-start-date', 'edit-start-time'])
     $(id).addEventListener('change', () => {
       const start = readStart();
@@ -1334,46 +1573,70 @@ function closeEdit() {
   editing = null;
   pendingEdit = null;
   // Событие могло исчезнуть, пока шла правка, — тогда панель просто пустеет
-  if (events.some(e => e.id === id)) select(id); else clearSelection();
+  const event = events.find(e => e.id === id);
+  if (event && !awaitingRead(event)) select(id); else clearSelection();
   applyInspectorVisibility();
 }
 
+function editFields() {
+  return {
+    subject: $('edit-subject').value,
+    body: $('edit-body').value,
+    startLocal: localStamp($('edit-start-date').value, $('edit-start-time').value),
+    endLocal: localStamp($('edit-end-date').value, $('edit-end-time').value),
+  };
+}
+
 function submitEdit() {
+  if (transferUi.opened || busyWriting() || !editing) return;
   const e = editing.event;
+  if (awaitingRead(e)) { editError(readPendingMessage(e)); return; }
+  const initial = editing.initial;
+  const fields = editFields();
   if (!addAttendeeFromInput()) return;
 
-  const subject = $('edit-subject').value.trim();
+  const subject = fields.subject.trim();
   if (!subject) { editError('Тема не может быть пустой'); $('edit-subject').focus(); return; }
 
-  const dates = ['edit-start-date', 'edit-start-time', 'edit-end-date', 'edit-end-time'].map(id => $(id).value);
-  if (dates.some(v => !v)) { editError('Проверь дату и время'); return; }
-  const startLocal = localStamp(dates[0], dates[1]);
-  const endLocal = localStamp(dates[2], dates[3]);
-  if (new Date(endLocal) <= new Date(startLocal)) { editError('Окончание должно быть позже начала'); return; }
-
   const calendarId = pickerValue($('edit-calendar'));
-  const payload = { id: e.id, calendarId };
+  if (!calendarId) { editError('Выбери доступный календарь'); return; }
+  const changes = {};
 
-  if (subject !== e.subject) payload.subject = subject;
-  if (startLocal !== e.startLocal || endLocal !== e.endLocal) {
-    payload.startLocal = startLocal;
-    payload.endLocal = endLocal;
+  if (fields.subject !== initial.subject) changes.subject = subject;
+  if (fields.startLocal !== initial.startLocal || fields.endLocal !== initial.endLocal) {
+    const start = new Date(fields.startLocal), end = new Date(fields.endLocal);
+    if (isNaN(start) || isNaN(end)) { editError('Проверь дату и время'); return; }
+    if (end <= start) { editError('Окончание должно быть позже начала'); return; }
+    changes.startLocal = fields.startLocal;
+    changes.endLocal = fields.endLocal;
   }
 
-  const text = $('edit-body').value.replace(/\r\n/g, '\n').trim();
-  if (!$('edit-body').disabled && text !== (e.body ?? '')) payload.body = text;
+  if (!$('edit-body').disabled && fields.body !== initial.body) changes.body = fields.body.trim();
 
   // Состав сравниваем по адресам: порядок и регистр значения не имеют
   const inExchange = isExchangeCalendar(e.calendarId) && isExchangeCalendar(calendarId);
   const key = list => list.map(a => (a.email ?? '').toLowerCase()).sort().join('\n');
   const peopleChanged = inExchange && !editing.attendeesLocked
     && key(editing.attendees) !== key(e.attendees ?? []);
-  if (peopleChanged) payload.attendees = editing.attendees.map(a => a.email);
+  if (peopleChanged) changes.attendees = editing.attendees.map(a => a.email);
 
-  const changed = Object.keys(payload).length > 2 || calendarId !== e.calendarId;
+  const changed = Object.keys(changes).length > 0 || calendarId !== e.calendarId;
   if (!changed) { closeEdit(); return; }
+  const payload = { id: e.id, revision: e.revision, calendarId, ...changes };
 
   editError(null);
+  if (calendarId !== e.calendarId) {
+    if (e.recurring || editing.attendees.length) {
+      editError(e.recurring ? 'Ряд выбирается целиком в меню встречи.' : 'Убери участников до смены календаря.');
+      return;
+    }
+    if (changes.startLocal && outsideInterval(new Date(changes.startLocal), new Date(changes.endLocal))) {
+      editError(RANGE_ERROR);
+      return;
+    }
+    transferUi.open(e, payload, true);
+    return;
+  }
 
   // Письмо может уйти только из Exchange и только когда во встрече есть люди
   const people = [...(e.attendees ?? []), ...editing.attendees].some(a => !a.organizer);
@@ -1405,6 +1668,15 @@ function pickScope(wholeSeries) {
 
 function askEditNotify() {
   if (!pendingEdit) return;
+  // Проверяем после выбора области, но до вопроса о рассылке. Дата всего
+  // ряда не меняется. У одной встречи дата может выйти за пределы загрузки.
+  const { startLocal, endLocal, wholeSeries } = pendingEdit.payload;
+  if (!wholeSeries && startLocal && outsideInterval(new Date(startLocal), new Date(endLocal))) {
+    pendingEdit = null;
+    if (moveDrag) { cancelMove(); toast(RANGE_ERROR); }
+    else editError(RANGE_ERROR);
+    return;
+  }
   if (!pendingEdit.askNotify) { sendEdit(false); return; }
 
   $('edit-notify-what').textContent = `«${pendingEdit.event.subject}»`
@@ -1417,12 +1689,16 @@ function sendEdit(notify) {
   editNotifyOverlay.classList.remove('open');
   if (!pendingEdit) return;
 
-  send('updateEvent', { ...pendingEdit.payload, notify });
+  if (!write('updateEvent', { ...pendingEdit.payload, notify })) return;
   pendingEdit = null;
 
   // Правку отправило перетаскивание — формы нет, ждёт сам блок
   if (moveDrag) { moveDrag.phase = 'saving'; positionEvents(); return; }
+  lockEditForm();
+}
 
+function lockEditForm() {
+  $('insp-body').inert = true;
   $('edit-save').disabled = true;
   $('edit-cancel').disabled = true;
   $('edit-save').textContent = 'Сохраняю…';
@@ -1462,6 +1738,7 @@ function finishEdit(result) {
   if (!editing) return;
 
   if (!result?.ok) {
+    $('insp-body').inert = false;
     $('edit-save').disabled = false;
     $('edit-cancel').disabled = false;
     $('edit-save').textContent = 'Сохранить';
@@ -1495,12 +1772,15 @@ function centerNow() {
 }
 const centerMinute = () => (scroller.scrollTop + scroller.clientHeight / 2) / HOUR * 60;
 
-function relayout(anchor = null) {
-  if (monitor.active && (moveDrag || dragging || draft || overlay.classList.contains('open'))) return;
+function relayout(anchor = null, segments) {
+  if (monitor.active && (moveDrag || dragging || draft || overlay.classList.contains('open'))) {
+    if (segments) { positionEvents(segments); markPast(); }
+    return;
+  }
   HOUR = monitor.active ? monitor.hourHeight() : baseHour() * settings.zoom;
   grid.classList.toggle('dense', monitor.active && HOUR < 24);
   document.documentElement.style.setProperty('--hour-h', HOUR + 'px');
-  positionEvents();
+  positionEvents(segments);
   drawNow();
 
   zoomInBtn.disabled  = settings.zoom >= ZOOM_MAX - 1e-6;
@@ -1746,10 +2026,9 @@ const overlay = $('new-overlay');
 let dragging = null;                 // {anchorMin, startY, drawing}
 let draft = null;                    // {fromMin, toMin}
 let newEventDate = null;             // локальная дата, показанная в форме
-let creating = false;               // ждём именно createResult, а не очередной фоновый снимок
-let awaitingCreated = false;         // сервер подтвердил запись, ждём обновления сетки
 
 function resetSaveButton() {
+  overlay.querySelectorAll('input, .picker').forEach(el => { el.inert = false; });
   $('new-cancel').disabled = false;
   $('new-save').disabled = false;
   $('new-save').textContent = 'Создать';
@@ -1764,8 +2043,8 @@ const asTime = m => `${pad(Math.floor(m / 60) % 24)}:${pad(Math.round(m) % 60)}`
 function showGhost(fromMin, toMin) {
   ghost.style.display = '';
   ghost.style.top = fromMin / 60 * HOUR + 'px';
-  ghost.style.height = Math.max((toMin - fromMin) / 60 * HOUR, 2) + 'px';
-  ghost.textContent = `${asTime(fromMin)} — ${asTime(toMin)}`;
+  ghost.style.height = Math.max((Math.min(toMin, 1440) - fromMin) / 60 * HOUR, 2) + 'px';
+  ghost.textContent = `${asTime(fromMin)} — ${toMin === 1440 ? '24:00' : asTime(toMin)}`;
 }
 
 function hideGhost() {
@@ -1783,7 +2062,7 @@ const ICON_TRASH = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" s
 
 scroller.addEventListener('mousedown', e => {
   // По событию — выбор, по кнопкам масштаба — их дело; рисуем только по пустому
-  if (e.button !== 0 || e.target.closest('.ev, .zoom')) return;
+  if (privacyUi.active || e.button !== 0 || editing || activeWrite || e.target.closest('.ev, .zoom')) return;
 
   dragging = { anchorMin: snap(minuteAtY(e.clientY)), startY: e.clientY, drawing: false };
   e.preventDefault();               // иначе тянется выделение текста
@@ -1815,31 +2094,50 @@ addEventListener('mouseup', () => {
   openNewEvent(draft.fromMin, draft.toMin);
 });
 
-function openNewEvent(fromMin, toMin, fromSearch = false) {
-  if (creating || overlay.classList.contains('open')) return;
-  const day = shownDate();
+function openNewEvent(fromMin, toMin, fromSearch = false, saved = null) {
+  if (privacyUi.active || overlay.classList.contains('open')) return;
+  if (editing || moveDrag || busyWriting()) {
+    hideGhost();
+    if (editing) toast('Сначала заверши правку события');
+    return;
+  }
+  const day = saved ? parseLocal(saved.date) : shownDate();
+  if (!saved && outsideWindow(day)) {
+    hideGhost();
+    toast('Выбери день в загруженном периоде календаря');
+    return;
+  }
   newEventDate = isoLocal(day);
-  planner.prepareDraft(fromSearch);
-  awaitingCreated = false;
+  planner.prepareDraft(fromSearch, saved?.searchOptions);
   clearTimeout(awayTimer);
   const writable = calendars.filter(c => c.canCreate !== false);
+  if (!writable.length && !saved) {
+    hideGhost();
+    toast('Нет доступных календарей для записи');
+    return;
+  }
   // Календарь по умолчанию из настроек; если он исчез — первый доступный
   const preferred = writable.some(c => c.id === settings.defaultCalendarId)
     ? settings.defaultCalendarId
     : writable[0]?.id ?? null;
-  renderPicker($('new-calendar'), writable, preferred);
+  renderPicker($('new-calendar'), writable, saved?.calendar ?? preferred);
   const remembered = settings.newEventReminder ?? 15;
-  renderReminderPicker($('new-reminder'), remembered >= 0 ? remembered : null);
+  renderReminderPicker($('new-reminder'), saved ? saved.reminder : remembered >= 0 ? remembered : null);
 
   $('new-when').textContent = longDate(day);
-  $('new-subject').value = '';
+  $('new-subject').value = saved?.subject ?? '';
   // Нарисованное мышью время — только предложение, его можно поправить
-  $('new-start').value = asTime(fromMin);
-  $('new-end').value = asTime(toMin);
+  $('new-start').value = saved?.start ?? asTime(fromMin);
+  $('new-end').value = saved?.end ?? asTime(toMin);
+  const tomorrow = new Date(day);
+  tomorrow.setDate(day.getDate() + 1);
+  $('new-next-day').checked = saved?.nextDay ?? (toMin >= 1440);
+  $('new-end-label').textContent = `Окончание на следующий день, ${tomorrow.getDate()} ${MONTHS[tomorrow.getMonth()]}`;
   $('new-error').style.display = 'none';
   $('new-save').disabled = false;
 
   overlay.classList.add('open');
+  if (saved && fromSearch) planner.validateDraft(readTime('new-start'), newEndMinutes());
   $('new-subject').focus();
 }
 
@@ -1880,21 +2178,20 @@ function readTime(id) {
 }
 
 function closeNewEvent() {
-  if (creating) return;
+  if (writing('createEvent')) return;
   overlay.classList.remove('open');
-  awaitingCreated = false;
   resetSaveButton();
   hideGhost();
   if (monitor.active) relayout();
 }
 
 function submitNewEvent() {
-  if (creating || !overlay.classList.contains('open')) return;
+  if (activeWrite || !overlay.classList.contains('open')) return;
   const subject = $('new-subject').value.trim();
   if (!subject) { $('new-subject').focus(); return; }
 
   const fromMin = readTime('new-start');
-  const toMin = readTime('new-end');
+  const toMin = newEndMinutes();
   const fail = message => {
     $('new-error').textContent = message;
     $('new-error').style.display = '';
@@ -1902,11 +2199,18 @@ function submitNewEvent() {
 
   if (fromMin === null || toMin === null) { fail('Проверь время начала и окончания'); return; }
   if (toMin <= fromMin) { fail('Окончание должно быть позже начала'); return; }
+  if (toMin - fromMin > 1440) { fail('Событие может длиться не более суток'); return; }
+  const day = parseLocal(newEventDate);
+  const start = new Date(day), end = new Date(day);
+  start.setMinutes(fromMin);
+  end.setMinutes(toMin);
+  if (outsideInterval(start, end)) { fail(RANGE_ERROR); return; }
   if (!planner.validateDraft(fromMin, toMin)) return;
 
   // Заготовка превращается в подобие будущей встречи: тема и цвет календаря
   // уже настоящие, но блок приглушён и помечен песочными часами
   const calendar = calendars.find(c => c.id === pickerValue($('new-calendar')));
+  if (!calendar || calendar.canCreate === false) { fail('Выбери доступный календарь'); return; }
   const color = calendar?.color ?? '#8e8e93';
 
   showGhost(fromMin, toMin);
@@ -1919,7 +2223,7 @@ function submitNewEvent() {
   $('new-save').disabled = true;
   $('new-cancel').disabled = true;
   $('new-save').textContent = 'Создаю…';
-  creating = true;
+  overlay.querySelectorAll('input, .picker').forEach(el => { el.inert = true; });
 
   // Выбор напоминания запоминается: следующее событие предложит его же
   const reminderValue = pickerValue($('new-reminder'));
@@ -1929,13 +2233,20 @@ function submitNewEvent() {
     saveSettings();
   }
 
-  send('createEvent', {
+  write('createEvent', {
     calendarId: pickerValue($('new-calendar')),
+    fromSearch: planner.isSearchDraft(),
+    ...planner.searchOptions(),
     subject,
     startLocal: localStamp(newEventDate, asTime(fromMin)),
-    endLocal: localStamp(newEventDate, asTime(toMin)),
+    endLocal: localStamp(isoLocal(end), asTime(toMin)),
     reminders: reminder === null ? [] : [reminder],
   });
+}
+
+function newEndMinutes() {
+  const end = readTime('new-end');
+  return end === null ? null : end + ($('new-next-day').checked ? 1440 : 0);
 }
 
 $('new-cancel').addEventListener('click', closeNewEvent);
@@ -1955,8 +2266,9 @@ addEventListener('keydown', e => {
 $('open-settings').addEventListener('click', () => send('openAccounts'));
 
 $('new-event').addEventListener('click', () => {
-  const start = snap(minutesOf(new Date()));
-  openNewEvent(start, Math.min(start + 60, 24 * 60));
+  const now = minutesOf(new Date());
+  const start = snap(now) === 1440 ? now : snap(now);
+  openNewEvent(start, start + 60);
 });
 
 // ── Перенос события мышью ──────────────────────────────────────────────
@@ -1968,10 +2280,10 @@ let moveDrag = null;                 // {id, event, originMin, startMin, lengthM
 let suppressClick = false;
 
 layer.addEventListener('mousedown', e => {
-  if (e.button !== 0 || editing || moveDrag) return;
+  if (privacyUi.active || e.button !== 0 || editing || moveDrag || activeWrite) return;
   const el = e.target.closest('.ev');
   const event = el && events.find(x => x.id === el.dataset.id);
-  if (!event?.canEdit || deletingIds.has(event.id) || relocatingIds.has(event.id)) return;
+  if (!event?.canEdit || awaitingRead(event)) return;
   // У продолжения нет начала в этом дне. Его даты меняются в панели.
   if (!sameDay(event.start, shownDate())) return;
 
@@ -2054,7 +2366,7 @@ addEventListener('mouseup', () => {
   const exchange = isExchangeCalendar(event.calendarId);
   pendingEdit = {
     payload: {
-      id: event.id, calendarId: event.calendarId,
+      id: event.id, revision: event.revision, calendarId: event.calendarId,
       startLocal: at(startMin), endLocal: at(startMin + lengthMin),
     },
     event,
@@ -2078,30 +2390,35 @@ function cancelMove() {
 
 /** Ответ приложения на перенос мышью. К этому моменту календарь уже перечитан. */
 function finishMove(result) {
-  const wasSelected = selectedId === moveDrag.id;
+  const moveId = moveDrag.id;
+  const wasSelected = selectedId === moveId;
   cancelMove();
 
-  if (!result?.ok) { toast(result?.message ?? 'Не удалось перенести событие'); return; }
+  if (!result?.ok) {
+    if (wasSelected) reselect(moveId);
+    toast(result?.message ?? 'Не удалось перенести событие');
+    return;
+  }
   // У события после переноса новый ключ — его присылает приложение
   if (wasSelected) reselect(result.id);
 }
 
 // ── Удаление события ───────────────────────────────────────────────────
-// Правый клик по событию открывает меню, удаление спрашивает подтверждение:
-// вернуть событие можно только через Outlook или «Недавно удалённые» в iCloud.
+// Меню учитывает права на событие. Область удаления ряда выбирается отдельно.
 const eventMenu = $('event-menu');
 const deleteOverlay = $('delete-overlay');
 let deleteTarget = null;
-const deletingIds = new Set();
 
 layer.addEventListener('contextmenu', e => {
   const el = e.target.closest('.ev');
   if (!el) return;
   e.preventDefault();
+  if (busyWriting() || editing || moveDrag || document.querySelector('.overlay.open')) return;
 
-  select(el.dataset.id);
   deleteTarget = events.find(x => x.id === el.dataset.id) ?? null;
   if (!deleteTarget) return;
+  if (awaitingRead(deleteTarget)) { toast(readPendingMessage(deleteTarget)); return; }
+  select(el.dataset.id);
 
   // Пункты меню зависят от события: ссылка, приглашение, повторяемость
   const show = (selector, on) => eventMenu.querySelectorAll(selector)
@@ -2112,6 +2429,10 @@ layer.addEventListener('contextmenu', e => {
   show('[data-part="series"]', deleteTarget.canRespond && deleteTarget.recurring);
 
   const targets = moveTargets(deleteTarget);
+  const canDelete = deleteTarget.canDelete === true;
+  if (!canDelete && !targets.length && !deleteTarget.joinUrl && !deleteTarget.canRespond) return;
+  show('#event-delete', canDelete);
+  show('#delete-separator', canDelete && (targets.length || deleteTarget.joinUrl || deleteTarget.canRespond));
   show('[data-part="move"]', targets.length > 0);
   // Над первым пунктом меню разделитель не нужен
   if (!deleteTarget.joinUrl && !deleteTarget.canRespond) show('.menu-sep[data-part="move"]', false);
@@ -2127,16 +2448,13 @@ layer.addEventListener('contextmenu', e => {
   eventMenu.classList.toggle('flip', left + box.width + SUBMENU_ROOM > innerWidth);
 });
 
-// ── Перенос в другой календарь ─────────────────────────────────────────
-// Повторяющаяся встреча переезжает всем рядом, поэтому вопроса «только эта
-// или весь ряд» здесь нет. Писем тоже нет: встречу с участниками не переносим.
+// ── Перенос и копирование в другой календарь ────────────────────────────
 const SUBMENU_ROOM = 240;            // сколько места справа нужно подменю
-const relocatingIds = new Set();
 
 /** Куда событие можно перенести. Пусто — пункта в меню нет. */
 function moveTargets(e) {
-  if (!e.canEdit || editing || e.attendees?.length || relocatingIds.has(e.id)) return [];
-  return calendars.filter(c => c.canCreate !== false && c.id !== e.calendarId);
+  if (!transferUi.allowed(e) || editing || activeWrite) return [];
+  return calendars.filter(c => c.canCreate && c.id !== e.calendarId);
 }
 
 $('event-move-list').addEventListener('click', e => {
@@ -2144,21 +2462,10 @@ $('event-move-list').addEventListener('click', e => {
   if (!button || !deleteTarget) return;
   eventMenu.classList.remove('open');
 
-  relocatingIds.add(deleteTarget.id);
-  applyDeletingMarks();
-  send('moveEvent', { id: deleteTarget.id, calendarId: button.dataset.move });
+  const to = moveTargets(deleteTarget).find(c => c.id === button.dataset.move);
+  if (!to) { toast('Календарь недоступен для записи'); return; }
+  transferUi.open(deleteTarget, { id: deleteTarget.id, revision: deleteTarget.revision, calendarId: to.id });
 });
-
-/** Ответ приложения на перенос. К этому моменту календарь уже перечитан. */
-function finishRelocate(result) {
-  const wasSelected = relocatingIds.has(selectedId);
-  relocatingIds.clear();
-  applyDeletingMarks();
-
-  if (!result?.ok) { toast(result?.message ?? 'Не удалось перенести событие'); return; }
-  // У события в новом календаре новый ключ — его присылает приложение
-  if (wasSelected) reselect(result.id);
-}
 
 /** Выбрать событие под новым ключом; не нашлось — панель пустеет. */
 function reselect(id) {
@@ -2176,89 +2483,16 @@ function toast(message) {
 
 $('event-join').addEventListener('click', () => {
   eventMenu.classList.remove('open');
-  if (deleteTarget?.joinUrl) send('openLink', deleteTarget.joinUrl);
+  if (deleteTarget?.joinUrl) joinUi.open(deleteTarget);
 });
 
-// ── Ответ на приглашение ───────────────────────────────────────────────
-// Сам ответ пишется в календарь всегда, а письмо организатору — только по
-// нажатию «Да». Отсчёт нужен, чтобы диалог не превращался в лишний клик:
-// молчание засчитывается как «нет», и ответ всё равно уходит.
-const NOTIFY_SECONDS = 5;
-const notifyOverlay = $('notify-overlay');
-let pendingRespond = null;   // ответ, ждущий решения об оповещении
-const responding = new Set();
-let notifyTimer = null;
-
-const ANSWER_TITLES = {
-  accepted: 'Принято',
-  tentative: 'Возможно',
-  declined: 'Отклонено',
-};
-
+// Для меню события и «Моего статуса» действует одно подтверждение ответа.
 eventMenu.querySelectorAll('[data-respond], [data-respond-series]').forEach(button => {
   button.addEventListener('click', () => {
     eventMenu.classList.remove('open');
-    if (!deleteTarget) return;
-
     const series = 'respondSeries' in button.dataset;
-    askNotify({
-      id: deleteTarget.id,
-      response: series ? button.dataset.respondSeries : button.dataset.respond,
-      wholeSeries: series,
-    }, deleteTarget);
+    invitationsUi.open(deleteTarget, button.dataset.respondSeries ?? button.dataset.respond, series);
   });
-});
-
-function askNotify(answer, event) {
-  if (responding.has(answer.id)) return;
-  pendingRespond = answer;
-
-  const who = event.organizer ? `, организатор — ${event.organizer}` : '';
-  $('notify-what').textContent =
-    `${ANSWER_TITLES[answer.response] ?? answer.response}: «${event.subject}»`
-    + (answer.wholeSeries ? ', весь ряд повторов' : '') + who;
-
-  let left = NOTIFY_SECONDS;
-  const tick = () => $('notify-countdown').textContent = `(${left})`;
-  tick();
-
-  notifyOverlay.classList.add('open');
-  $('notify-no').focus();
-
-  clearInterval(notifyTimer);
-  notifyTimer = setInterval(() => {
-    left -= 1;
-    tick();
-    if (left <= 0) sendRespond(false);
-  }, 1000);
-}
-
-function sendRespond(notify) {
-  clearInterval(notifyTimer);
-  notifyTimer = null;
-  notifyOverlay.classList.remove('open');
-
-  if (!pendingRespond) return;
-  responding.add(pendingRespond.id);
-  if (selectedId === pendingRespond.id) $('my-status')?.classList.add('status-sending');
-  send('respond', { ...pendingRespond, notify });
-  pendingRespond = null;
-}
-
-$('notify-yes').addEventListener('click', () => sendRespond(true));
-$('notify-no').addEventListener('click', () => sendRespond(false));
-
-// Escape и клик мимо означают то же, что и молчание: ответ без оповещения.
-// Отмены здесь нет намеренно — решение уже принято нажатием в меню.
-notifyOverlay.addEventListener('mousedown', e => {
-  if (e.target === notifyOverlay) sendRespond(false);
-});
-
-// Enter здесь не перехватываем: фокус стоит на «Нет», и нажатие само по себе
-// сработает как клик по нему. Перехват сделал бы Enter на кнопке «Да»
-// отказом — keydown приходит раньше click.
-addEventListener('keydown', e => {
-  if (notifyOverlay.classList.contains('open') && e.key === 'Escape') sendRespond(false);
 });
 
 addEventListener('mousedown', e => {
@@ -2267,35 +2501,59 @@ addEventListener('mousedown', e => {
 
 $('event-delete').addEventListener('click', () => {
   eventMenu.classList.remove('open');
-  if (!deleteTarget) return;
+  if (!deleteTarget?.canDelete || busyWriting()) return;
 
   const cal = calendars.find(c => c.id === deleteTarget.calendarId);
   $('delete-what').textContent =
-    `«${deleteTarget.subject}», ${hhmm(deleteTarget.start)} — ${hhmm(deleteTarget.end)}`
+    `«${deleteTarget.subject}», ${longDate(deleteTarget.start)}, ${hhmm(deleteTarget.start)} — ${hhmm(deleteTarget.end)}`
     + (cal ? `, ${cal.name}` : '');
 
-  // Про рассылку предупреждаем честно: приложение никому ничего не отправляет
-  $('delete-note').textContent = deleteTarget.attendees?.length
-    ? 'Участникам отмена не рассылается — событие исчезнет только у тебя.'
-    : 'Событие уйдёт в корзину, восстановить его можно там же.';
-
+  $('delete-scope').hidden = !(deleteTarget.recurring && cal?.group === 'iCloud');
+  $('delete-scope').disabled = $('delete-cancel').disabled = false;
+  $('delete-scope').querySelectorAll('input').forEach(input => { input.checked = false; });
   $('delete-error').style.display = 'none';
-  $('delete-confirm').disabled = false;
-  $('delete-confirm').textContent = 'Удалить';
+  showDeleteScope();
   deleteOverlay.classList.add('open');
+  $('delete-cancel').focus();
 });
 
-$('delete-cancel').addEventListener('click', () => deleteOverlay.classList.remove('open'));
+function deleteScope() {
+  if ($('delete-scope').hidden) return 'one';
+  return $('delete-scope').querySelector('input:checked')?.value;
+}
+
+function showDeleteScope() {
+  const scope = deleteScope();
+  $('delete-confirm').disabled = !scope;
+  $('delete-confirm').textContent = scope === 'series' ? 'Удалить весь ряд' : 'Удалить';
+  $('delete-note').textContent = scope === 'series'
+    ? 'Исчезнут все встречи ряда, включая прошедшие и изменённые.'
+    : !scope ? 'Выбери, какие встречи удалить.' : deleteTarget.recurring
+    ? 'Остальные даты останутся в календаре.'
+    : deleteTarget.attendees?.length ? 'Участникам отмена не рассылается — событие исчезнет только у тебя.'
+    : 'Событие исчезнет из календаря.';
+}
+
+function closeDelete() {
+  if (writing('deleteEvent')) return;
+  deleteOverlay.classList.remove('open');
+  deleteTarget = null;
+}
+
+$('delete-scope').addEventListener('change', showDeleteScope);
+$('delete-cancel').addEventListener('click', closeDelete);
 deleteOverlay.addEventListener('mousedown', e => {
-  if (e.target === deleteOverlay) deleteOverlay.classList.remove('open');
+  if (e.target === deleteOverlay) closeDelete();
 });
 
 $('delete-confirm').addEventListener('click', () => {
-  if (!deleteTarget) return;
-  $('delete-confirm').disabled = true;
+  const scope = deleteScope();
+  if (!deleteTarget?.canDelete || !scope || !deleteOverlay.classList.contains('open')) return;
+  if (!write('deleteEvent', { id: deleteTarget.id, revision: deleteTarget.revision, wholeSeries: scope === 'series' })) return;
+  $('delete-confirm').disabled = $('delete-cancel').disabled = $('delete-scope').disabled = true;
+  $('delete-error').style.display = 'none';
   $('delete-confirm').textContent = 'Удаляю…';
-  markDeleting(deleteTarget.id, true);
-  send('deleteEvent', { id: deleteTarget.id });
+  applyDeletingMarks();
 });
 
 /**
@@ -2303,15 +2561,10 @@ $('delete-confirm').addEventListener('click', () => {
  * перерисовывается на каждом обновлении данных, и без него пометка слетала бы,
  * пока сервер ещё думает.
  */
-function markDeleting(id, on) {
-  if (on) deletingIds.add(id); else deletingIds.delete(id);
-  applyDeletingMarks();
-}
-
 function applyDeletingMarks() {
   layer.querySelectorAll('.ev').forEach(el => {
-    const on = deletingIds.has(el.dataset.id);
-    const relocating = !on && relocatingIds.has(el.dataset.id);
+    const on = writing('deleteEvent', el.dataset.id);
+    const relocating = writing('moveEvent', el.dataset.id);
     el.classList.toggle('deleting', on);
     el.classList.toggle('relocating', relocating);
     el.querySelector('.ev-status')?.remove();
@@ -2326,9 +2579,16 @@ function applyDeletingMarks() {
 const accountsOverlay = $('accounts-overlay');
 let openUpdates = false;
 let accountsEdited = false;
-accountsOverlay.querySelector('[data-section="accounts"].settings-content').addEventListener('input', () => {
-  accountsEdited = true;
-});
+let savedIdentity = null;
+accountsOverlay.querySelector('[data-section="accounts"].settings-content').addEventListener('input', updateAccountEdits);
+
+function updateAccountEdits() {
+  const { exchange, icloud } = savedIdentity ?? {};
+  const current = collectAccounts();
+  accountsEdited = !!(current.exchange.password || current.icloud.appPassword) ||
+    ['server', 'userName', 'email'].some(k => current.exchange[k] !== (exchange?.[k] ?? '')) ||
+    current.icloud.userName !== (icloud?.userName ?? '');
+}
 
 function showUpdate(info) {
   if (!info) return;
@@ -2362,7 +2622,7 @@ function showUpdate(info) {
 $('update-open').addEventListener('click', () => { openUpdates = true; send('openAccounts'); });
 $('update-check').addEventListener('click', () => send('checkUpdate'));
 $('update-install').addEventListener('click', () => {
-  if (accountsEdited || editing || moveDrag || responding.size || remindersSaving ||
+  if (accountsEdited || editing || moveDrag || activeWrite ||
       document.querySelector('.overlay.open:not(#accounts-overlay)')) {
     $('update-status').textContent = 'Сначала завершите редактирование или закройте несохранённые изменения.';
     return;
@@ -2455,17 +2715,21 @@ function showMonitorSettings() {
   const list = $('monitor-calendars');
   $('monitor-calendar-mode').value = settings.filterMonitorCalendars ? 'selected' : 'visible';
   list.hidden = !settings.filterMonitorCalendars;
-  if (list.hidden) return;
+  if (!list.hidden) renderCalendarChecks(list, id => settings.monitorCalendarIds.includes(id));
+}
 
-  // Календари могут загрузиться или обновиться, пока настройки открыты.
+// Календари могут загрузиться или обновиться, пока настройки открыты.
+function renderCalendarChecks(list, checked) {
   const focused = list.contains(document.activeElement) && document.activeElement.value;
+  const top = list.scrollTop;
   list.innerHTML = calendars.map(c => `
     <label>
-      <input type="checkbox" value="${esc(c.id)}" ${settings.monitorCalendarIds.includes(c.id) ? 'checked' : ''}>
+      <input type="checkbox" value="${esc(c.id)}" ${checked(c.id) ? 'checked' : ''}>
       ${cube(c.color)}<span>${esc(c.name)}</span>
       <small>${esc(c.group)}${settings.hidden.includes(c.id) ? ' · скрыт' : ''}</small>
     </label>`).join('') || '<div class="dialog-note">Пока нет загруженных календарей.</div>';
-  if (focused) Array.from(list.querySelectorAll('input')).find(input => input.value === focused)?.focus();
+  if (focused) Array.from(list.querySelectorAll('input')).find(input => input.value === focused)?.focus({ preventScroll: true });
+  list.scrollTop = top;
 }
 
 $('monitor-calendar-mode').addEventListener('change', ({ target }) => {
@@ -2493,6 +2757,23 @@ const notificationFields = [
   ['notification-sound', 'notificationSound', true],
 ];
 
+let notificationScreens = [];
+
+function showNotificationScreens() {
+  const field = $('notification-monitor');
+  // Первые два пункта следуют за окном или мышью. Фиксированный экран
+  // сохраняем по идентификатору, даже если его временно отключили.
+  field.options.length = 2;
+  for (const screen of notificationScreens) field.add(new Option(screen.name, screen.id));
+  const id = settings.notificationMonitor;
+  const missing = id?.startsWith('screen:') && !notificationScreens.some(s => s.id === id);
+  if (missing) field.add(new Option('Выбранный экран отключён', id));
+  field.value = id;
+  if (field.selectedIndex < 0) field.value = 'active';
+  $('notification-monitor-note').hidden = !missing;
+  $('notification-preview').disabled = !!missing;
+}
+
 function showNotificationSettings() {
   for (const [id, key, fallback] of notificationFields) {
     const field = $(id);
@@ -2502,22 +2783,48 @@ function showNotificationSettings() {
       if (field.selectedIndex < 0) field.value = fallback;
     }
   }
-  const system = $('notification-mode').value === 'windows';
-  $('notification-options').hidden = system;
-  $('notification-system').hidden = !system;
+  const mode = $('notification-mode').value;
+  showNotificationScreens();
+  $('notification-options').hidden = mode !== 'wincal';
+  $('notification-system').hidden = mode !== 'windows';
+  $('notification-calendar-settings').hidden = mode === 'off';
+  const list = $('notification-calendars');
+  if (privacyUi.active || mode === 'off') list.replaceChildren();
+  else if (!$('notification-mode').parentElement.hidden) {
+    const muted = new Set(settings.mutedCalendarIds);
+    renderCalendarChecks(list, id => !muted.has(id));
+  }
 }
+
+$('notification-calendars').addEventListener('change', ({ target }) => {
+  if (privacyUi.active || settings.notificationMode === 'off') return;
+  // Временно недоступные календари остаются в списке отключённых.
+  const muted = new Set(settings.mutedCalendarIds);
+  if (target.checked) muted.delete(target.value);
+  else muted.add(target.value);
+  settings.mutedCalendarIds = [...muted];
+  saveSettings();
+  planner.render();
+});
 
 for (const [id, key, fallback] of notificationFields) {
   settings[key] ??= fallback;
   $(id).addEventListener('change', ({ target }) => {
+    if (privacyUi.active) return;
     settings[key] = target.type === 'checkbox' ? target.checked :
       typeof fallback === 'number' ? Number(target.value) : target.value;
-    showNotificationSettings();
     saveSettings();
+    if (id === 'notification-monitor') showNotificationScreens();
+    if (id === 'notification-mode') {
+      showNotificationSettings();
+      planner.render();
+    }
   });
 }
 
-$('notification-preview').addEventListener('click', () => send('previewNotification'));
+$('notification-preview').addEventListener('click', () => {
+  if (!$('notification-options').hidden && !$('notification-preview').disabled) send('previewNotification');
+});
 
 /** Показать раздел настроек. Кнопки проверки и сохранения относятся только к доступам. */
 function showSettingsSection(name) {
@@ -2527,6 +2834,7 @@ function showSettingsSection(name) {
     .forEach(c => { c.hidden = c.dataset.section !== name; });
   if (name === 'order') showCalendarOrder();
   if (name === 'monitor') showMonitorSettings();
+  if (name === 'notifications') showNotificationSettings();
 
   const accounts = name === 'accounts';
   $('acc-test').hidden = $('acc-save').hidden = !accounts;
@@ -2537,11 +2845,11 @@ accountsOverlay.querySelectorAll('.settings-nav button').forEach(b =>
   b.addEventListener('click', () => showSettingsSection(b.dataset.section)));
 
 function openAccounts(accounts) {
+  if (privacyUi.active || accountsOverlay.classList.contains('open')) return;
   showSettingsSection(openUpdates ? 'updates' : 'accounts');
   accountsEdited = openUpdates = false;
   $('update-auto').checked = settings.updateAuto;
   $('update-every').value = settings.updateEvery;
-  showNotificationSettings();
   $('minimize-to').value = settings.minimizeTo === 'taskbar' ? 'taskbar' : 'tray';
   fillDefaultCalendar();
   $('acc-ews-server').value = accounts?.exchange?.server ?? '';
@@ -2551,14 +2859,40 @@ function openAccounts(accounts) {
   $('acc-ews-pass').value = '';
   $('acc-icloud-pass').value = '';
 
-  // Подсказка в поле пароля зависит от того, сохранён ли он
-  $('acc-ews-pass').placeholder = accounts?.exchange?.hasPassword ? 'без изменений' : 'не задан';
-  $('acc-icloud-pass').placeholder = accounts?.icloud?.hasPassword ? 'без изменений' : 'не задан';
+  savedIdentity = accounts;
+  updatePasswordHints();
 
   $('acc-error').style.display = 'none';
   $('acc-ok').style.display = 'none';
   accountsOverlay.classList.add('open');
 }
+
+function closeAccounts() {
+  $('notification-monitor').options.length = 2;
+  accountsOverlay.classList.remove('open');
+  accountsOverlay.querySelectorAll('input[type="password"]').forEach(input => { input.value = ''; });
+  savedIdentity = null;
+  accountsEdited = false;
+  accountsBusy(false);
+}
+
+function updatePasswordHints() {
+  const same = (id, value) => $(id).value.trim().toLowerCase() === value?.trim().toLowerCase();
+  const { exchange, icloud } = savedIdentity ?? {};
+  const exchangeSaved = exchange?.hasPassword && same('acc-ews-server', exchange.server) && same('acc-ews-user', exchange.userName);
+  const appleSaved = icloud?.hasPassword && same('acc-icloud-user', icloud.userName);
+  $('acc-ews-pass').placeholder = exchangeSaved ? 'без изменений' : 'введи пароль';
+  $('acc-icloud-pass').placeholder = appleSaved ? 'без изменений' : 'введи пароль приложения';
+  $('acc-ews-pass').required = !exchangeSaved && !!($('acc-ews-server').value.trim() || $('acc-ews-user').value.trim());
+  $('acc-icloud-pass').required = !appleSaved && !!$('acc-icloud-user').value.trim();
+}
+
+// Даже пароль, введённый прямо сейчас, нельзя переносить на другой сервер.
+for (const id of ['acc-ews-server', 'acc-ews-user', 'acc-icloud-user'])
+  $(id).addEventListener('input', () => {
+    $(id === 'acc-icloud-user' ? 'acc-icloud-pass' : 'acc-ews-pass').value = '';
+    updatePasswordHints();
+  });
 
 const collectAccounts = () => ({
   exchange: {
@@ -2575,32 +2909,34 @@ const collectAccounts = () => ({
 
 function accountsBusy(on, label) {
   for (const id of ['acc-test', 'acc-save', 'acc-cancel']) $(id).disabled = on;
+  accountsOverlay.querySelectorAll('[data-section="accounts"] input').forEach(input => { input.disabled = on; });
+  $('default-calendar').inert = on;
   $('acc-test').textContent = on && label === 'test' ? 'Проверяю…' : 'Проверить';
   $('acc-save').textContent = on && label === 'save' ? 'Сохраняю…' : 'Сохранить';
 }
 
-$('acc-cancel').addEventListener('click', () => accountsOverlay.classList.remove('open'));
-$('acc-test').addEventListener('click', () => {
-  accountsBusy(true, 'test');
+function submitAccounts(test) {
+  if (privacyUi.active || !accountsOverlay.classList.contains('open')) return;
+  updatePasswordHints();
   $('acc-error').style.display = 'none';
   $('acc-ok').style.display = 'none';
-  send('testAccounts', collectAccounts());
-});
-$('acc-save').addEventListener('click', () => {
-  accountsBusy(true, 'save');
-  send('saveAccounts', collectAccounts());
-});
+  const missing = accountsOverlay.querySelector('input[type="password"]:invalid');
+  if (missing || activeWrite || editing || moveDrag || document.querySelector('.overlay.open:not(#accounts-overlay)')) {
+    $('acc-error').textContent = missing ? missing.id === 'acc-ews-pass'
+      ? 'Введи пароль для выбранного сервера и логина Exchange.' : 'Введи пароль приложения для выбранного Apple ID.'
+      : 'Сначала заверши изменение события.';
+    $('acc-error').style.display = '';
+    missing?.focus();
+    return;
+  }
+  accountsBusy(true, test ? 'test' : 'save');
+  send(test ? 'testAccounts' : 'saveAccounts', collectAccounts());
+}
+$('acc-cancel').addEventListener('click', closeAccounts);
+$('acc-test').addEventListener('click', () => submitAccounts(true));
+$('acc-save').addEventListener('click', () => submitAccounts(false));
 
 // ── Мелочи ─────────────────────────────────────────────────────────────
-/**
- * Текст с кликабельными ссылками. Экранируем сначала, ищем ссылки потом —
- * иначе разметка из тела встречи попала бы в вывод как есть.
- */
-function linkify(text) {
-  return esc(text).replace(/https?:\/\/[^\s<>"']+/g,
-    url => `<a class="link" href="${url}">${url}</a>`);
-}
-
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c =>
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -2625,8 +2961,26 @@ function reportMaxButton() {
 addEventListener('resize', reportMaxButton);
 
 // ── Старт ──────────────────────────────────────────────────────────────
+privacyUi.mount();
 planner.mount();
 monitor.mount();
+weekUi.mount({
+  shift: shiftDay, today: goToday,
+  openDay(date) {
+    if (!weekShown()) return;
+    clearSelection();
+    dayOffset = daysBetween(parseLocal(date), anchorDay);
+    setView('day');
+    renderDay();
+  },
+  chooseSlot(slot) {
+    if (!weekShown() || privacyUi.active) return;
+    clearSelection();
+    planner.chooseSlot(slot);
+  },
+  refresh() { send('refresh'); },
+});
+searchUi.mount();
 renderDay();
 reportMaxButton();
 send('ready');

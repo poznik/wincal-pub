@@ -34,14 +34,15 @@ public class ICloudRetryTests
             <propstat><prop>
               <current-user-principal><href>/1/principal/</href></current-user-principal>
               <C:calendar-home-set><href>/1/calendars/</href></C:calendar-home-set>
-            </prop></propstat>
+              <resourcetype><collection/></resourcetype>
+            </prop><status>HTTP/1.1 200 OK</status></propstat>
           </response>
           <response>
             <href>/1/calendars/home/</href>
             <propstat><prop>
               <displayname>Дом</displayname>
               <resourcetype><collection/><C:calendar/></resourcetype>
-            </prop></propstat>
+            </prop><status>HTTP/1.1 200 OK</status></propstat>
           </response>
         </multistatus>
         """;
@@ -57,13 +58,14 @@ public class ICloudRetryTests
             Requests++;
             return Task.FromResult(new HttpResponseMessage(status)
             {
-                Content = new StringContent((int)status == 207 ? Multistatus : "", Encoding.UTF8, "application/xml"),
+                Content = new StringContent((int)status != 207 ? "" : request.Method.Method == "REPORT"
+                    ? """<multistatus xmlns="DAV:"/>""" : Multistatus, Encoding.UTF8, "application/xml"),
             });
         }
     }
 
     private static ICloudSource Source(HttpMessageHandler handler) =>
-        new(new ICloudOptions { UserName = "user", AppPassword = "app-password", RootUrl = "https://caldav.test" }, handler);
+        new(new ICloudOptions { UserName = "user", AppPassword = "app-password" }, handler);
 
     private sealed class TimeoutHandler(string method, int failures = 1) : DelegatingHandler(new ScriptedHandler())
     {
@@ -76,7 +78,7 @@ public class ICloudRetryTests
             if (request.Method == HttpMethod.Options)
             {
                 Assert.Null(request.Headers.Authorization);
-                Assert.Equal("https://caldav.test/", request.RequestUri!.AbsoluteUri);
+                Assert.Equal("https://caldav.icloud.com/", request.RequestUri!.AbsoluteUri);
                 Probes++;
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
             }

@@ -12,8 +12,6 @@ public sealed record ExchangeOptions
     public required string UserName { get; init; }
 
     public required string Password { get; init; }
-
-    public bool VerifySsl { get; init; } = true;
 }
 
 public sealed record ICloudOptions

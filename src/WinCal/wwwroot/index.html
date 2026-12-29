@@ -5,6 +5,17 @@
 <title>WinCal</title>
 <link rel="stylesheet" href="app.css">
 <link rel="stylesheet" href="monitor.css">
+<link rel="stylesheet" href="monitor-join.css">
+<link rel="stylesheet" href="join.css">
+<link rel="stylesheet" href="diagnostics.css">
+<link rel="stylesheet" href="time-search.css">
+<link rel="stylesheet" href="changes.css">
+<link rel="stylesheet" href="invitations.css">
+<link rel="stylesheet" href="transfer.css">
+<link rel="stylesheet" href="meeting-settings.css">
+<link rel="stylesheet" href="privacy.css">
+<link rel="stylesheet" href="week.css">
+<link rel="stylesheet" href="search.css">
 </head>
 <body>
 
@@ -68,6 +79,7 @@
     </div>
 
     <div class="cal-groups" id="cal-groups"></div>
+    <button type="button" id="open-sync" aria-pressed="false" aria-controls="day-overview">Синхронизация</button>
 
     <div class="mini">
       <div class="mini-head">
@@ -83,16 +95,36 @@
   <div class="toolbar drag">
     <div class="toolbar-left">
       <button class="plus" id="new-event" title="Новое событие">+</button>
+      <button id="open-search" type="button" title="Поиск встреч (Ctrl+K)" aria-label="Поиск встреч"
+              aria-keyshortcuts="Control+k" aria-haspopup="dialog" aria-controls="search-dialog">
+        <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+             stroke-width="1.7" stroke-linecap="round" aria-hidden="true">
+          <circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/>
+        </svg>
+      </button>
+      <button id="open-changes" type="button" aria-controls="day-overview" aria-pressed="false" aria-label="Изменения">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+          stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.4 3.8v4.4h4.4M2.6 8a7.6 7.6 0 1 1 .8 6M10 5.8v4.4l2.8 1.8"/>
+        </svg>
+        <span class="changes-label">Изменения</span><span id="changes-count"></span>
+      </button>
     </div>
-    <!-- Недели и месяца в v1 нет: в дне работают с событиями, год нужен как
-         обзорная картинка. Показывать вкладки, которые ничего не делают,
-         хуже, чем их не иметь. -->
     <div class="segmented">
-      <button class="on" data-view="day">День</button>
-      <button data-view="monitor">Второй монитор</button>
+      <button id="view-day" class="on" data-view="day">День</button>
+      <button id="view-week" data-view="week">Неделя</button>
+      <button id="view-monitor" data-view="monitor">Второй монитор</button>
       <button data-view="year">Год</button>
     </div>
     <div class="toolbar-right">
+      <button id="privacy-open" aria-haspopup="dialog" aria-controls="privacy-menu" aria-expanded="false">
+        <svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+          stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M1.3 10Q10-2.2 18.7 10Q10 22.2 1.3 10Z"/><circle cx="10" cy="10" r="2.8"/>
+          <path class="eye-off" d="M3 3 17 17"/>
+        </svg>
+        <span id="privacy-label"></span><span id="privacy-left"></span>
+      </button>
       <button id="update-open" title="Обновление WinCal" aria-label="Обновление WinCal" hidden>
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor"
              stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -206,6 +238,8 @@
       </button>
     </div>
 
+    <section id="week-view" class="week" aria-label="Обзор недели"></section>
+
     <!-- ══ Год ══ Обзорная картина: двенадцать месяцев с номерами недель.
          Событий не показываем, но число нажимается — открывает этот день. -->
     <div class="year" id="year-view">
@@ -262,11 +296,15 @@
         <button class="on" data-section="accounts">Календари</button>
         <button data-section="order">Порядок встреч</button>
         <button data-section="notifications">Уведомления</button>
+        <button data-section="meeting">Подключение</button>
         <button data-section="monitor">Второй монитор</button>
         <button data-section="window">Окно</button>
         <button data-section="updates">Обновления</button>
       </nav>
 
+      <div class="settings-content" data-section="meeting" hidden>
+        <div id="meeting-settings"></div>
+      </div>
       <div class="settings-content" data-section="updates" hidden>
         <h3 id="update-running">WinCal</h3>
         <p id="update-status" role="status"></p>
@@ -334,13 +372,23 @@
         <select id="notification-mode">
           <option value="wincal">Карточки WinCal</option>
           <option value="windows">Стандартные уведомления Windows</option>
+          <option value="off">Не показывать</option>
         </select>
+        <div id="notification-calendar-settings">
+          <div id="notification-calendar-title">Получать уведомления из календарей</div>
+          <div id="notification-calendars" class="calendar-list" role="group"
+               aria-labelledby="notification-calendar-title" aria-describedby="notification-calendar-note"></div>
+          <div class="dialog-note" id="notification-calendar-note">Выбор сохраняется сразу и не влияет на видимость календарей.</div>
+        </div>
         <div id="notification-options">
           <label for="notification-monitor">Экран</label>
           <select id="notification-monitor">
             <option value="active">С активным окном</option>
             <option value="pointer">С курсором мыши</option>
           </select>
+          <div class="dialog-note" id="notification-monitor-note" role="status" hidden>
+            Карточки не появятся на другом экране. Подключи выбранный экран или выбери другой.
+          </div>
           <div class="dialog-row">
             <div>
               <label for="notification-corner">Положение</label>
@@ -371,7 +419,7 @@
       </div>
 
       <div class="settings-content" data-section="accounts">
-        <div class="when">Пароли хранятся на этой машине в зашифрованном виде и никуда не отправляются.</div>
+        <div class="when">Пароли хранятся на этом компьютере в зашифрованном виде. При смене сервера или логина введи пароль заново.</div>
 
         <label for="default-calendar">Календарь по умолчанию</label>
         <div class="picker" id="default-calendar"></div>
@@ -395,7 +443,7 @@
       </div>
       <div>
         <label for="acc-ews-pass">Пароль</label>
-        <input id="acc-ews-pass" type="password" placeholder="без изменений">
+        <input id="acc-ews-pass" type="password" autocomplete="off" placeholder="без изменений">
       </div>
     </div>
 
@@ -407,7 +455,7 @@
       </div>
       <div>
         <label for="acc-icloud-pass">Пароль приложения</label>
-        <input id="acc-icloud-pass" type="password" placeholder="без изменений">
+        <input id="acc-icloud-pass" type="password" autocomplete="off" placeholder="без изменений">
       </div>
     </div>
 
@@ -491,12 +539,12 @@
       <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"
            stroke-linecap="round" stroke-linejoin="round">
         <rect x="2" y="3" width="12" height="11" rx="2"/><path d="M2 6.4h12M5.2 1.8v2.4M10.8 1.8v2.4"/>
-      </svg>В календарь<span class="menu-arrow">›</span>
+      </svg>В другой календарь<span class="menu-arrow">›</span>
     </button>
     <div class="context-menu submenu" id="event-move-list"></div>
   </div>
 
-  <div class="menu-sep"></div>
+  <div class="menu-sep" id="delete-separator"></div>
   <button id="event-delete" class="danger">
     <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"
          stroke-linecap="round" stroke-linejoin="round">
@@ -509,12 +557,16 @@
      перенос мышью, перенос в другой календарь. -->
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<!-- Подтверждение удаления. Спрашиваем всегда: восстановить событие можно
-     только через Outlook или «Недавно удалённые» в iCloud. -->
+<!-- Удаление ряда требует отдельного выбора перед подтверждением. -->
 <div class="overlay" id="delete-overlay">
   <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="delete-title">
     <h2 id="delete-title">Удалить событие?</h2>
     <div class="when" id="delete-what"></div>
+    <fieldset id="delete-scope" hidden>
+      <legend>Это событие повторяется. Что удалить?</legend>
+      <label><input type="radio" name="delete-scope" value="one"> Только эту встречу</label>
+      <label><input type="radio" name="delete-scope" value="series"> Весь ряд, включая другие даты</label>
+    </fieldset>
     <div class="dialog-note" id="delete-note"></div>
     <div class="dialog-error" id="delete-error" style="display:none"></div>
     <div class="dialog-buttons">
@@ -524,24 +576,37 @@
   </div>
 </div>
 
-<!-- Оповещать ли организатора об ответе. В Outlook то же самое спрятано в
-     подменю «Принять» → «Отправить ответ сейчас / Не отправлять ответ».
-     Молчание засчитывается как «нет»: письмо человеку уходит только по
-     нажатию, ответ в календаре записывается в любом случае. -->
-<div class="overlay" id="notify-overlay">
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="notify-title">
-    <h2 id="notify-title">Оповестить отправителя?</h2>
-    <div class="when" id="notify-what"></div>
-    <div class="dialog-note">
-      Ответ запишется в календаре в любом случае. Оповещение — это письмо
-      организатору встречи.
-    </div>
-    <div class="dialog-buttons">
-      <button id="notify-yes">Да</button>
-      <button id="notify-no" class="primary">Нет <span id="notify-countdown">(5)</span></button>
-    </div>
+<!-- Подробности и явное подтверждение ответа появляются только по запросу. -->
+<dialog id="notify-overlay" aria-labelledby="notify-title"></dialog>
+
+<dialog id="search-dialog" aria-label="Поиск встреч">
+  <div class="search-bar">
+    <svg width="22" height="22" viewBox="0 0 20 20" fill="none" stroke="currentColor"
+         stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+      <circle cx="8.5" cy="8.5" r="6"/><path d="m13 13 5 5"/>
+    </svg>
+    <input id="search-query" type="text" role="combobox" autocomplete="off" spellcheck="false"
+           maxlength="256" placeholder="Встреча, человек, место или календарь" aria-label="Поиск встреч"
+           aria-controls="search-list" aria-expanded="false" autofocus>
+    <button id="search-clear" type="button" aria-label="Очистить запрос" title="Очистить запрос" hidden>×</button>
+    <button id="search-close" type="button" aria-label="Закрыть поиск" title="Закрыть поиск">Esc</button>
   </div>
-</div>
+  <div class="search-filters">
+    <div role="group" aria-label="Когда">
+      <button data-filter="all" aria-pressed="true">Все</button>
+      <button data-filter="upcoming" aria-pressed="false">Предстоящие</button>
+      <button data-filter="past" aria-pressed="false">Прошедшие</button>
+    </div>
+    <label><input id="search-hidden" type="checkbox"> Включая скрытые календари</label>
+  </div>
+  <div id="search-empty" role="status"></div>
+  <div id="search-list" role="listbox" aria-label="Результаты поиска"></div>
+  <button id="search-more" hidden>Показать ещё</button>
+  <footer>
+    <div id="search-range"></div>
+    <span id="search-count" role="status"></span>
+  </footer>
+</dialog>
 
 <!-- Правка повторяющейся встречи: одно вхождение или весь ряд. -->
 <div class="overlay" id="scope-overlay">
@@ -603,6 +668,8 @@
         <input id="new-end" type="time" step="300">
       </div>
     </div>
+    <label class="next-day"><input id="new-next-day" type="checkbox">
+      <span id="new-end-label">Окончание на следующий день</span></label>
 
     <label for="new-calendar">Календарь</label>
     <div class="picker" id="new-calendar"></div>
@@ -620,8 +687,39 @@
   </div>
 </div>
 
+<section id="privacy-menu" role="dialog" aria-labelledby="privacy-title" hidden>
+  <header>
+    <h2 id="privacy-title">Приватность</h2>
+    <span id="privacy-status" aria-live="polite"></span>
+  </header>
+  <div id="privacy-duration" role="group" aria-label="Включить защиту">
+    <button data-minutes="0" aria-pressed="true">До отключения</button>
+    <button data-minutes="30" aria-pressed="false">30 мин</button>
+    <button data-minutes="60" aria-pressed="false">60 мин</button>
+  </div>
+  <div id="privacy-modes">
+    <button data-mode="personal"><b>Скрыть личное</b><span>iCloud и приватные встречи Exchange</span></button>
+    <button data-mode="busy"><b>Только занятость</b><span>Время встреч и цвета календарей</span></button>
+    <button data-mode="maximum"><b>Максимальный</b><span>Только время, без различий календарей</span></button>
+    <button data-mode="normal"><b>Обычный режим</b><span>Показывать все сведения</span></button>
+  </div>
+  <p id="privacy-note">Выбери срок, затем режим. При защите календарь доступен только для просмотра.</p>
+  <label><input id="privacy-pipe" type="checkbox">Скрывать и для других программ</label>
+  <p>Без этой опции Reco и другие программы получают обычные данные через локальный канал. Приватные встречи от них скрыты всегда.</p>
+  <p id="privacy-shortcut"></p>
+</section>
+
+<script src="join.js"></script>
+<script src="privacy.js"></script>
+<script src="meeting-settings.js"></script>
+<script src="time-search.js"></script>
+<script src="changes.js"></script>
+<script src="invitations.js"></script>
 <script src="planner.js"></script>
 <script src="monitor.js"></script>
+<script src="transfer.js"></script>
+<script src="week.js"></script>
+<script src="search.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

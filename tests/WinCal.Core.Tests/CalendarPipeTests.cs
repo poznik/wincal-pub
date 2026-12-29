@@ -3,6 +3,7 @@ using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
 using WinCal.Core.Model;
+using WinCal.Core.Settings;
 using WinCal.Core.Sharing;
 using WinCal.Core.Sync;
 
@@ -44,6 +45,61 @@ public class CalendarPipeTests
     private static long Ms(DateTime local) => new DateTimeOffset(local).ToUnixTimeMilliseconds();
 
     private static string Range(DateTime from, DateTime to) => $$"""{"get":"events","from":{{Ms(from)}},"to":{{Ms(to)}}}""";
+
+    [Fact]
+    public void Приватная_встреча_скрыта_в_канале_и_обоих_уведомлениях()
+    {
+        var e = Event("private-subject", Noon,
+            new Attendee("private-person", "p@example.com", ResponseKind.Accepted, false, false)) with { Private = true };
+        var range = Range(Noon, Noon.AddHours(1));
+        var item = Ask(range, View(e)).GetProperty("events")[0];
+        Assert.Equal("Занято", item.GetProperty("title").GetString());
+        Assert.DoesNotContain("private-subject", item.ToString());
+        Assert.Empty(item.GetProperty("people").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("link").ValueKind);
+        Assert.Equal(item.GetProperty("key").GetString(), Ask(range, View(e)).GetProperty("events")[0].GetProperty("key").GetString());
+        var content = MeetingAlert.Describe(e, 0, e.StartUtc, false);
+        Assert.False(content.CanJoin);
+        Assert.Equal("Занято", content.Subject);
+        var xml = MeetingAlert.Xml(e, 0, e.StartUtc, false);
+        Assert.DoesNotContain(e.Subject, xml);
+        Assert.DoesNotContain("join", xml);
+    }
+
+    [Fact]
+    public void Канал_отдаёт_распознанную_пользовательскую_ссылку_только_для_открытого_события()
+    {
+        const string url = "https://video.example.org/team";
+        var e = Event("meeting", Noon) with { LinkSources = ["https://example.org/plan.pdf", url], JoinUrl = null };
+        var range = Range(Noon, Noon.AddHours(1));
+        var view = View(e) with { Presentation = new() { MeetingDomains = ["video.example.org"] } };
+        Assert.Equal(url, Ask(range, view).GetProperty("events")[0].GetProperty("link").GetString());
+        var hidden = view with { Presentation = view.Presentation with { ProtectPipe = true, Mode = PresentationSettings.Busy } };
+        Assert.DoesNotContain("video.example.org", Ask(range, hidden).ToString());
+    }
+
+    [Fact]
+    public void Режим_показа_распространяется_на_канал_только_по_выбору()
+    {
+        var e = Event("private-meeting", Noon) with { MyResponse = ResponseKind.Declined };
+        var range = Range(Noon, Noon.AddHours(1));
+        var options = new PresentationSettings { Mode = PresentationSettings.Maximum };
+        var screen = View(e) with { Presentation = options };
+        var shared = screen with { Presentation = options with { ProtectPipe = true } };
+        Assert.Equal("private-meeting", Ask(range, screen).GetProperty("events")[0].GetProperty("title").GetString());
+        var item = Ask(range, shared).GetProperty("events")[0];
+        Assert.Equal("Занято", item.GetProperty("title").GetString());
+        Assert.True(item.GetProperty("free").GetBoolean());
+        Assert.Equal("none", item.GetProperty("response").GetString());
+        Assert.Empty(item.GetProperty("people").EnumerateArray());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("link").ValueKind);
+        Assert.DoesNotContain("private-meeting", item.ToString());
+        Assert.DoesNotContain("work", item.ToString());
+        var calendar = Ask("""{"get":"calendars"}""", shared).GetProperty("calendars")[0];
+        Assert.Equal("Календари", calendar.GetProperty("group").GetString());
+        Assert.Equal("Занято", calendar.GetProperty("name").GetString());
+        Assert.Equal(calendar.GetProperty("id").GetString(), item.GetProperty("calendar").GetString());
+    }
 
     [Fact]
     public void События_отдаются_те_что_задевают_промежуток()

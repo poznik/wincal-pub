@@ -14,12 +14,32 @@ public sealed record CalendarSnapshot(
     /// <summary>Хотя бы один источник не отдал данные.</summary>
     public bool Partial => Failures.Count > 0;
 
+    /// <summary>Только явные отмены из последнего успешного ответа, отдельно от активных встреч.</summary>
+    public IReadOnlyList<CalEvent> Cancellations { get; init; } = [];
+
     /// <summary>Время успешного чтения каждого источника. При сбое оно не сдвигается.</summary>
     public ImmutableDictionary<CalendarSource, DateTime> LastSuccessUtc { get; init; }
         = ImmutableDictionary<CalendarSource, DateTime>.Empty;
+
+    /// <summary>Ближний опрос ничего не говорит о состоянии отдалённых дат.</summary>
+    public ImmutableDictionary<CalendarSource, DateTime> LastFullSuccessUtc { get; init; }
+        = ImmutableDictionary<CalendarSource, DateTime>.Empty;
+
+    public ImmutableDictionary<CalendarSource, SyncWindow> LastRead { get; init; }
+        = ImmutableDictionary<CalendarSource, SyncWindow>.Empty;
+    public ImmutableDictionary<CalendarSource, SyncWindow> LastFullRead { get; init; }
+        = ImmutableDictionary<CalendarSource, SyncWindow>.Empty;
+    public ImmutableDictionary<CalendarSource, SyncWindow> LastNearRead { get; init; }
+        = ImmutableDictionary<CalendarSource, SyncWindow>.Empty;
 }
 
-public sealed record SourceFailure(CalendarSource Source, string Message, bool AuthFailed);
+public sealed record SourceFailure(CalendarSource Source, string Message, bool AuthFailed)
+{
+    internal TimeSpan? RetryAfter { get; init; }
+    internal IReadOnlyList<CalendarInfo> Catalog { get; init; } = [];
+    public CalendarInfo? Calendar { get; init; }
+    public ReadProblem Problem { get; init; }
+}
 
 public static class SnapshotMerge
 {
@@ -48,9 +68,16 @@ public static class SnapshotMerge
         untouched ??= new HashSet<CalendarSource>();
         var kept = fresh.Failures.Select(f => f.Source).Concat(untouched).ToHashSet();
 
+        // Если одиночную встречу перенесли на сегодня с другого устройства,
+        // прежний блок может лежать за пределами узкого окна. UID ряда, наоборот,
+        // общий для многих дат, убирать по нему соседние вхождения нельзя.
+        static (CalendarSource, string, string, DateTime?) Identity(CalEvent e) =>
+            (e.Source, e.CalendarId, e.SeriesUid ?? e.ExternalId, e.Recurring ? e.OriginalStartUtc ?? e.StartUtc : null);
+        var replaced = full ? null : fresh.Events.Where(e => e.ExternalId.Length != 0).Select(Identity).ToHashSet();
         var keptEvents = previous.Events.Where(e =>
             kept.Contains(e.Source)
-            || (!full && (e.EndUtc <= fromUtc || e.StartUtc >= toUtc)));
+            || (!full && (e.EndUtc <= fromUtc || e.StartUtc >= toUtc)
+                && !replaced!.Contains(Identity(e))));
         var events = keptEvents.Concat(fresh.Events).OrderBy(e => e.StartUtc).ToList();
 
         // Порядок источников сохраняем: от него зависит порядок в списке календарей
@@ -71,7 +98,12 @@ public static class SnapshotMerge
             Events = events,
             TakenUtc = fresh.TakenUtc,
             Failures = failures,
+            Cancellations = fresh.Cancellations,
             LastSuccessUtc = previous.LastSuccessUtc.SetItems(fresh.LastSuccessUtc),
+            LastFullSuccessUtc = previous.LastFullSuccessUtc.SetItems(fresh.LastFullSuccessUtc),
+            LastRead = previous.LastRead.SetItems(fresh.LastRead),
+            LastFullRead = previous.LastFullRead.SetItems(fresh.LastFullRead),
+            LastNearRead = previous.LastNearRead.SetItems(fresh.LastNearRead),
         };
     }
 }
@@ -80,7 +112,7 @@ public static class SnapshotMerge
 public sealed record SourceResult(CalendarSource Source, CalendarSnapshot Snapshot);
 
 /// <summary>
-/// Сводит Exchange и iCloud в один набор. Отказ одного источника не отменяет
+/// Сводит подключённые календари в один набор. Отказ одного источника не отменяет
 /// данные другого: рабочие встречи должны быть видны, даже когда iCloud
 /// недоступен, и наоборот.
 /// </summary>
@@ -91,7 +123,7 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
     {
         // Источники опрашиваются одновременно: они независимы, а последовательный
         // обход растягивал ожидание на сумму их времён вместо максимума
-        var results = await Task.WhenAll(sources.Select(source => FetchResultAsync(source, fromUtc, toUtc, ct)));
+        var results = await Task.WhenAll(Sources.Select(source => FetchResultAsync(source, fromUtc, toUtc, false, ct)));
 
         var calendars = results.SelectMany(r => r.Snapshot.Calendars).ToList();
         var events = results.SelectMany(r => r.Snapshot.Events).ToList();
@@ -100,12 +132,16 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
         events.Sort((a, b) => a.StartUtc.CompareTo(b.StartUtc));
         return new CalendarSnapshot(calendars, events, DateTime.UtcNow, failures)
         {
+            Cancellations = results.SelectMany(r => r.Snapshot.Cancellations).ToArray(),
             LastSuccessUtc = results.SelectMany(r => r.Snapshot.LastSuccessUtc).ToImmutableDictionary(),
+            LastRead = results.SelectMany(r => r.Snapshot.LastRead).ToImmutableDictionary(),
+            LastNearRead = results.SelectMany(r => r.Snapshot.LastNearRead).ToImmutableDictionary(),
         };
     }
 
     /// <summary>Какие источники опрашиваются.</summary>
     public IReadOnlyList<CalendarSource> Kinds { get; } = sources.Select(s => s.Kind).ToList();
+    internal IReadOnlyList<ICalendarSource> Sources { get; } = sources.ToArray();
 
     /// <summary>
     /// Тот же опрос, но каждый источник отдаётся, как только ответил. Exchange
@@ -113,19 +149,11 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
     /// с повторами — под минуту. Ждать его, чтобы показать рабочие встречи,
     /// незачем.
     /// </summary>
-    public IAsyncEnumerable<SourceResult> FetchEachAsync(
-        DateTime fromUtc, DateTime toUtc, CancellationToken ct = default) =>
-        FetchEachAsync(_ => (fromUtc, toUtc), ct);
-
-    internal async IAsyncEnumerable<SourceResult> FetchEachAsync(
-        Func<CalendarSource, (DateTime From, DateTime To)> window,
+    public async IAsyncEnumerable<SourceResult> FetchEachAsync(
+        DateTime fromUtc, DateTime toUtc,
         [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
     {
-        var pending = sources.Select(source =>
-        {
-            var (from, to) = window(source.Kind);
-            return FetchResultAsync(source, from, to, ct);
-        }).ToList();
+        var pending = Sources.Select(source => FetchResultAsync(source, fromUtc, toUtc, false, ct)).ToList();
 
         while (pending.Count > 0)
         {
@@ -135,30 +163,64 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
         }
     }
 
-    private static async Task<SourceResult> FetchResultAsync(
-        ICalendarSource source, DateTime fromUtc, DateTime toUtc, CancellationToken ct)
+    internal static async Task<SourceResult> FetchResultAsync(
+        ICalendarSource source, DateTime fromUtc, DateTime toUtc, bool full, CancellationToken ct,
+        Action<int, int>? progress = null)
     {
-        var (calendars, events, failure) = await FetchOneAsync(source, fromUtc, toUtc, ct);
+        ct.ThrowIfCancellationRequested();
+        var started = DateTime.UtcNow;
+        var cancellations = new List<CalEvent>();
+        void Cancelled(CalEvent item)
+        {
+            if (cancellations.Count >= 100_000)
+                throw new InvalidDataException("Слишком много отмен за выбранный период.");
+            cancellations.Add(item);
+        }
+        var (calendars, events, failure) = await FetchOneAsync(source, fromUtc, toUtc, full, ct, progress, Cancelled)
+            .ConfigureAwait(false);
         var snapshot = new CalendarSnapshot(
             calendars,
             events.OrderBy(e => e.StartUtc).ToList(),
             DateTime.UtcNow,
             failure is null ? [] : [failure]);
         if (failure is null)
-            snapshot = snapshot with { LastSuccessUtc = snapshot.LastSuccessUtc.Add(source.Kind, snapshot.TakenUtc) };
+        {
+            var read = snapshot.LastSuccessUtc.Add(source.Kind, snapshot.TakenUtc);
+            var range = snapshot.LastRead.Add(source.Kind, new SyncWindow(started, snapshot.TakenUtc, fromUtc, toUtc));
+            snapshot = snapshot with
+            {
+                Cancellations = cancellations,
+                LastSuccessUtc = read,
+                LastFullSuccessUtc = full ? read : snapshot.LastFullSuccessUtc,
+                LastRead = range,
+                LastFullRead = full ? range : snapshot.LastFullRead,
+                LastNearRead = full ? snapshot.LastNearRead : range,
+            };
+        }
         return new SourceResult(source.Kind, snapshot);
     }
 
     private static async Task<(IReadOnlyList<CalendarInfo> Calendars,
                                IReadOnlyList<CalEvent> Events,
                                SourceFailure? Failure)>
-        FetchOneAsync(ICalendarSource source, DateTime fromUtc, DateTime toUtc, CancellationToken ct)
+        FetchOneAsync(ICalendarSource source, DateTime fromUtc, DateTime toUtc, bool full, CancellationToken ct,
+            Action<int, int>? progress, Action<CalEvent> cancelled)
     {
         var started = Environment.TickCount64;
+        CalendarInfo? reading = null;
+        IReadOnlyList<CalendarInfo> calendars = [];
         try
         {
-            var calendars = await source.GetCalendarsAsync(ct);
-            var events = await source.GetEventsAsync(fromUtc, toUtc, ct);
+            calendars = await source.GetCalendarsAsync(full, ct).ConfigureAwait(false);
+            var index = 0;
+            void Begin(CalendarInfo calendar)
+            {
+                if (calendar.Id == reading?.Id) return;
+                reading = calendar;
+                progress?.Invoke(++index, calendars.Count);
+            }
+            if (calendars.Count == 1) Begin(calendars[0]);
+            var events = await source.ReadEventsAsync(fromUtc, toUtc, Begin, cancelled, ct).ConfigureAwait(false);
 
             Diagnostics.Log.Debug(
                 $"{source.Kind}: календарей {calendars.Count}, событий {events.Count}, "
@@ -171,7 +233,8 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
             // Отдельный вид отказа: после него синхронизацию нельзя повторять
             // сразу — учётка блокируется
             Diagnostics.Log.Debug($"{source.Kind}: вход отклонён за {Environment.TickCount64 - started} мс");
-            return ([], [], new SourceFailure(source.Kind, e.Message, AuthFailed: true));
+            return ([], [], new SourceFailure(source.Kind, e.Message, AuthFailed: true)
+                { RetryAfter = e.RetryAfter, Calendar = reading, Catalog = calendars });
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
@@ -183,9 +246,22 @@ public sealed class CalendarService(IReadOnlyList<ICalendarSource> sources)
             // сетевых сбоев он и есть главное
             Diagnostics.Log.Debug(
                 $"{source.Kind}: сбой {e.GetType().Name} за {Environment.TickCount64 - started} мс"
-                + $"{(e.InnerException is { } inner ? $", внутреннее {inner.GetType().Name}: {inner.Message}" : "")}");
+                + $"{(e.InnerException is { } inner ? $", внутреннее {inner.GetType().Name}" : "")}");
 
-            return ([], [], new SourceFailure(source.Kind, e.Message, AuthFailed: false));
+            var problem = e switch
+            {
+                InvalidDataException or System.Xml.XmlException or FormatException => ReadProblem.Incomplete,
+                // Переполнение CalendarView и неполная пачка свойств EWS.
+                // На этапе чтения папки полнота списка событий ещё неизвестна.
+                InvalidOperationException when source.Kind == CalendarSource.Exchange && reading is not null
+                    => ReadProblem.Incomplete,
+                OperationCanceledException or TimeoutException => ReadProblem.Timeout,
+                HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden } => ReadProblem.AccessDenied,
+                HttpRequestException => ReadProblem.Network,
+                _ => ReadProblem.Other,
+            };
+            return ([], [], new SourceFailure(source.Kind, e.Message, AuthFailed: false)
+                { Calendar = reading, Problem = problem, Catalog = calendars });
         }
     }
 }

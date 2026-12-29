@@ -71,7 +71,7 @@ internal static class UpdateInstaller
         using var worker = Process.Start(start) ?? throw new IOException();
         if (!await Task.Run(() =>
         {
-            for (int i = 0; i < 120 && !worker.HasExited; i++)
+            for (int i = 0; i < 240 && !worker.HasExited; i++)
                 if (waiting.WaitOne(250)) return true;
             return false;
         }))
@@ -95,6 +95,8 @@ internal static class UpdateInstaller
             var setup = Path.Combine(Folder, release.FileName);
             using var locked = File.OpenRead(setup);
             if (!Task.Run(() => release.Matches(locked, CancellationToken.None)).GetAwaiter().GetResult()) return;
+            if (!UpdatePublisher.Verified(Path.Combine(dir, "WinCal.exe"), setup))
+                throw new InvalidDataException("Издатель обновления не подтверждён");
             var previous = Path.Combine(Folder, "previous");
             CopyApplication(dir, previous);
             waiting.Set();
@@ -121,8 +123,15 @@ internal static class UpdateInstaller
             ArgumentList = { "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/NOCLOSEAPPLICATIONS",
                 "/NORESTARTAPPLICATIONS", "/DIR=" + dir, "/LOG=" + Path.Combine(Folder, "install.log") }
         };
+        // Резервная копия уже готова. Установка разворачивает свою вёрстку
+        // с нуля, поэтому исключённые из выпуска скрипты не переживут обновление.
+        ClearWeb(dir);
         using var process = Process.Start(start) ?? throw new IOException();
-        process.WaitForExit();
+        if (!process.WaitForExit(5 * 60_000))
+        {
+            StopWorker(process);
+            return false;
+        }
         var info = FileVersionInfo.GetVersionInfo(Path.Combine(dir, "WinCal.exe"));
         return process.ExitCode == 0 && new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart) == version;
     }
@@ -141,9 +150,24 @@ internal static class UpdateInstaller
             if (ready.WaitOne(500)) return !process.WaitForExit(5000);
         }
         // Только что запущенная копия за минуту не успела открыть календарь.
-        if (!process.HasExited) process.Kill();
-        process.WaitForExit();
+        StopWorker(process);
         return false;
+    }
+
+    private sealed class StillRunning(Exception? inner = null) : Exception("Помощник ещё работает", inner);
+
+    private static void StopWorker(Process process)
+    {
+        try
+        {
+            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            if (!process.WaitForExit(15_000)) throw new StillRunning();
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception
+            or AggregateException or NotSupportedException)
+        {
+            if (!process.HasExited) throw new StillRunning(ex);
+        }
     }
 
     internal static bool InstallOrRestore(string dir, string previous, Func<bool> install, Func<string, bool> start)
@@ -152,20 +176,69 @@ internal static class UpdateInstaller
         {
             if (install() && start(dir)) return true;
         }
+        // Пока установщик пишет в каталог, нельзя затирать файлы параллельно.
+        catch (StillRunning) { throw; }
         catch (Exception ex) { Log.Error("Новая версия не запустилась", ex); }
         CopyApplication(previous, dir);
         return false;
     }
 
+    // Состав согласован с [Files] в WinCal.iss. В старых выпусках были также XML WebView2.
+    private static readonly string[] OptionalFiles =
+    [
+        "app.ico", "LICENSE", "THIRD-PARTY-NOTICES.txt", "Microsoft.Web.WebView2.Core.xml",
+        "Microsoft.Web.WebView2.WinForms.xml", "Microsoft.Web.WebView2.Wpf.xml",
+    ];
+
+    private static void CheckPath(string path)
+    {
+        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
+            throw new IOException("Ожидался обычный каталог или файл WinCal");
+    }
+
+    private static void ClearWeb(string dir)
+    {
+        var web = Path.Combine(dir, "wwwroot");
+        if (!Directory.Exists(web)) return;
+        CheckPath(dir);
+        CheckPath(web);
+        Directory.Delete(web, recursive: true);
+    }
+
     // Копируем только файлы приложения. Настройки, календарь и деинсталлятор не трогаем.
     internal static void CopyApplication(string source, string destination)
     {
+        if (Path.GetFullPath(source).Equals(Path.GetFullPath(destination), StringComparison.OrdinalIgnoreCase))
+            throw new IOException();
         Directory.CreateDirectory(destination);
-        File.Copy(Path.Combine(source, "WinCal.exe"), Path.Combine(destination, "WinCal.exe"), true);
+        CheckPath(source);
+        CheckPath(destination);
         var web = Path.Combine(source, "wwwroot");
-        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint,
+        CheckPath(web);
+        CheckPath(Path.Combine(source, "WinCal.exe"));
+        var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = 0,
             IgnoreInaccessible = false };
-        foreach (var file in Directory.EnumerateFiles(web, "*", options))
+        var files = new List<string>();
+        foreach (var entry in Directory.EnumerateFileSystemEntries(web, "*", options))
+        {
+            CheckPath(entry);
+            if (File.Exists(entry)) files.Add(entry);
+        }
+        foreach (var name in OptionalFiles.Prepend("WinCal.exe"))
+        {
+            var from = Path.Combine(source, name);
+            var to = Path.Combine(destination, name);
+            if (File.Exists(to)) CheckPath(to);
+            if (File.Exists(from))
+            {
+                CheckPath(from);
+                File.Copy(from, to, overwrite: true);
+            }
+            else File.Delete(to);
+        }
+        ClearWeb(destination);
+        Directory.CreateDirectory(Path.Combine(destination, "wwwroot"));
+        foreach (var file in files)
         {
             var to = Path.Combine(destination, Path.GetRelativePath(source, file));
             Directory.CreateDirectory(Path.GetDirectoryName(to)!);

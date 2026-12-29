@@ -78,10 +78,41 @@ public class NotificationTests(Xunit.Abstractions.ITestOutputHelper output)
     });
 
     [Fact]
+    public void При_смене_режима_видимая_карточка_обновляется_в_обе_стороны() => OnSta(() =>
+    {
+        var now = DateTime.UtcNow;
+        var e = new CalEvent
+        {
+            Source = CalendarSource.ICloud, CalendarId = "test", ExternalId = "a", Subject = "Тест показа",
+            StartUtc = now.AddMinutes(10), EndUtc = now.AddHours(1), Revision = "r1",
+            LinkSources = ["https://zoom.us/j/987654321"],
+        };
+        var window = MakeWindow(NotificationWindow.ActiveScreen(false));
+        try
+        {
+            var content = MeetingAlert.Describe(e, 10, now, false, new());
+            window.Push(e.Key, content, e.EndUtc, new UiSettings());
+            Layout(window);
+            Assert.Contains(Buttons(window), b => b.Tag is "join" && b.IsVisible);
+            window.Refresh([e], [], now, new() { Mode = PresentationSettings.Personal });
+            Layout(window);
+            var masked = Assert.IsType<NotificationWindow.Card>(window.Cards.Items[0]).Content;
+            Assert.Equal("Занято", masked.Subject);
+            Assert.Null(masked.JoinUrl);
+            Assert.DoesNotContain(Buttons(window), b => b.Tag is "join" or "start" or "later" && b.IsVisible);
+            window.Refresh([e], [], now, new());
+            Layout(window);
+            Assert.Equal(content, Assert.IsType<NotificationWindow.Card>(window.Cards.Items[0]).Content);
+            Assert.Contains(Buttons(window), b => b.Tag is "join" && b.IsVisible);
+        }
+        finally { window.Close(); }
+    });
+
+    [Fact]
     public void Отложить_передаёт_ключ_встречи_а_пример_ничего_не_делает() => OnSta(() =>
     {
         var actions = new List<(string, string?)>();
-        var window = MakeWindow(NotificationWindow.ActiveScreen(false), (a, k) => actions.Add((a, k)));
+        var window = MakeWindow(NotificationWindow.ActiveScreen(false), (a, k, _) => actions.Add((a, k)));
         window.Push("work", Example, DateTime.UtcNow.AddHours(1), new UiSettings());
         window.Push(null, Example, DateTime.UtcNow.AddHours(1), new UiSettings());
         Layout(window);
@@ -123,9 +154,9 @@ public class NotificationTests(Xunit.Abstractions.ITestOutputHelper output)
         Assert.False(window.IsVisible);
     });
 
-    private static NotificationWindow MakeWindow(Screen screen, Action<string, string?>? action = null)
+    private static NotificationWindow MakeWindow(Screen screen, NotificationAction? action = null)
     {
-        var window = new NotificationWindow(screen, action ?? ((_, _) => { }));
+        var window = new NotificationWindow(screen, action ?? ((_, _, _) => { }));
         // Окно WPF проходит настоящее измерение и размещение без вспышки на рабочем столе.
         window.ContentRendered += (_, _) =>
         {

@@ -214,9 +214,24 @@ const monitor = (() => {
     const answer = next && ANSWERS[next.response];
     put('monitor-same', [answer && answer[0].toUpperCase() + answer.slice(1),
       same.length && 'Одновременно: ' + same.map(item => item.subject).join(', ')].filter(Boolean).join(' · '));
+    showCall('current', current);
+    showCall('event', next);
     fitTitle();
     renderRange(now);
     dayDone = ready && !warning && !settings.hidden.length;
+  }
+
+  // Отдельная кнопка оставляет нажатие по названию для открытия карточки.
+  function showCall(slot, item) {
+    const button = $('monitor-join-' + slot);
+    if (!button) return;
+    const links = item?.links?.filter(link => link.service) ?? [];
+    const visible = links.length > 0 && !item.masked && !awaitingRead(item) && !editing;
+    button.hidden = !visible;
+    const action = !visible ? '' : links.length > 1 ? 'Выбрать ссылку' :
+      'Подключиться · ' + links[0].service + ' · ' + links[0].domain;
+    button.title = action;
+    button.setAttribute('aria-label', action);
   }
 
   // Длинное название не обрезаем одной строкой, а набираем мельче в две.
@@ -277,6 +292,22 @@ const monitor = (() => {
       const button = e.target.closest('button');
       if (button) setRange(button.dataset.range);
     });
+    for (const slot of ['current', 'event']) {
+      const target = $('monitor-' + slot);
+      const pair = document.createElement('div');
+      pair.className = 'monitor-pair';
+      const button = document.createElement('button');
+      button.id = 'monitor-join-' + slot;
+      button.hidden = true;
+      button.className = 'monitor-call';
+      button.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="2" y="5" width="13" height="14" rx="3"/><path d="M17 10l5-4v12l-5-4z"/></svg>';
+      button.addEventListener('click', () => {
+        const event = slot === 'current' ? current : next;
+        if (event && !button.hidden && !awaitingRead(event)) joinUi.open(event);
+      });
+      target.replaceWith(pair);
+      pair.append(target, button);
+    }
     $('monitor-current').addEventListener('click', () => openEvent(current?.id));
     $('monitor-event').addEventListener('click', () => openEvent(next?.id));
     new ResizeObserver(() => { if (active) fitTitle(); }).observe($('monitor-strip'));
