@@ -27,6 +27,9 @@ footer { border-top: 1px solid var(--line); color: var(--muted) }
 .bar nav { gap: 28px }
 .bar a, aside a { color: var(--text); text-decoration: none }
 .bar .brand { font-size: 23px; font-weight: 700; gap: 9px; color: var(--ink); letter-spacing: -.04em }
+.bar .language { color: var(--blue); font-weight: 600 }
+.bar .language:hover { text-decoration: underline }
+header .bar nav { margin-left: auto; margin-right: 20px }
 nav a:hover, nav a[aria-current] { color: var(--blue); text-decoration: underline }
 h1, h2, h3 { margin: 0; color: var(--ink); line-height: 1.18; letter-spacing: -.03em }
 h2 { font-size: 1.65rem; scroll-margin-top: 24px }
@@ -35,7 +38,7 @@ p { margin: 0 0 1em }
 .hero, .google { display: grid; grid-template-columns: 39fr 61fr; gap: 6%; align-items: center }
 .hero { padding-block: clamp(44px, 6vw, 78px) }
 .hero h1 { font-size: clamp(3.75rem, 5.7vw, 5rem); letter-spacing: -.055em; line-height: 1.05 }
-.hero h1 span { display: block; font-size: clamp(1.35rem, 2.2vw, 1.8rem); margin: .35em 0 .85em; letter-spacing: -.035em; color: var(--blue) }
+.hero p.subtitle { font-weight: 700; line-height: 1.18; font-size: clamp(1.35rem, 2.2vw, 1.8rem); margin: .35em 0 .85em; letter-spacing: -.035em; color: var(--blue) }
 .hero p { font-size: 1.125rem }
 .download {
   display: inline-flex;
@@ -83,13 +86,16 @@ th:first-child { width: 35% }
 @media (max-width: 900px) {
   .hero, .google, .doc { grid-template-columns: minmax(0, 1fr); gap: 32px }
   .wrap { max-width: 700px }
-  .hero h1 span { font-size: 1.6rem }
+  .hero p.subtitle { font-size: 1.6rem }
   .hero .note, .google h2 { max-width: none }
   aside nav { position: static; gap: 10px }
   .heading { padding-block: 36px 26px }
   .google { padding-block: 36px }
 }
-@media (max-width: 700px) {
+@media (max-width: 800px) {
+  header .bar { position: relative }
+  header .bar nav { margin: 0 }
+  .bar .language { position: absolute; right: 0; top: 21px }
   body { font-size: 16px }
   .bar, header .bar nav { flex-direction: column; align-items: start }
   .bar { padding-block: 14px; gap: 10px }
