@@ -1,0 +1,106 @@
+:root {
+  --ink: #172338;
+  --text: #374760;
+  --muted: #53637b;
+  --blue: #075fbf;
+  --line: #dce5ef;
+  --light: #f3f7fc;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: white;
+  color: var(--text);
+  font: 17px/1.62 "Segoe UI", system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+a { color: var(--blue); text-underline-offset: .2em }
+a:hover { text-decoration-thickness: 2px }
+:focus-visible { outline: 3px solid #1972d1; outline-offset: 4px }
+.skip { position: absolute; top: -150px; background: white; padding: 8px }
+.skip:focus { top: 0 }
+.wrap { width: min(1120px, 90%); margin: auto }
+header { border-bottom: 1px solid var(--line) }
+footer { border-top: 1px solid var(--line); color: var(--muted) }
+.bar, .bar nav, .brand { display: flex; align-items: center }
+.bar { justify-content: space-between; gap: 16px; padding-block: 20px; font-size: 15px }
+.bar nav { gap: 28px }
+.bar a, aside a { color: var(--text); text-decoration: none }
+.bar .brand { font-size: 23px; font-weight: 700; gap: 9px; color: var(--ink); letter-spacing: -.04em }
+nav a:hover, nav a[aria-current] { color: var(--blue); text-decoration: underline }
+h1, h2, h3 { margin: 0; color: var(--ink); line-height: 1.18; letter-spacing: -.03em }
+h2 { font-size: 1.65rem; scroll-margin-top: 24px }
+h3 { font-size: 1.25rem }
+p { margin: 0 0 1em }
+.hero, .google { display: grid; grid-template-columns: 39fr 61fr; gap: 6%; align-items: center }
+.hero { padding-block: clamp(44px, 6vw, 78px) }
+.hero h1 { font-size: clamp(3.75rem, 5.7vw, 5rem); letter-spacing: -.055em; line-height: 1.05 }
+.hero h1 span { display: block; font-size: clamp(1.35rem, 2.2vw, 1.8rem); margin: .35em 0 .85em; letter-spacing: -.035em; color: var(--blue) }
+.hero p { font-size: 1.125rem }
+.download {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 13px 20px;
+  margin: 8px 0 14px;
+  font-size: 1rem;
+  font-weight: 600;
+  color: white;
+  text-decoration: none;
+  background: var(--blue);
+  border-radius: 9px;
+}
+.download:hover { background: #054b99 }
+.hero .note { font-size: .9rem; color: var(--muted); line-height: 1.5; margin: 0; max-width: 46ch }
+.preview { display: block; border-radius: 12px }
+.preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: inherit;
+  border: 1px solid #cedae9;
+  box-shadow: 0 18px 48px -12px #164c922e, 0 2px 6px #164c920d;
+}
+.google { align-items: start; border-top: 1px solid var(--line); padding-block: 54px }
+.google h2 { font-size: clamp(1.65rem, 2.55vw, 2.125rem); max-width: 20ch; text-wrap: balance }
+.google h3 { margin-bottom: .5em }
+.google p + h3 { margin-top: 1.6em }
+.heading { padding-block: 54px 36px }
+.heading h1 { font-size: clamp(1.65rem, 3.8vw, 2.9rem); hyphens: auto; text-wrap: balance }
+.heading p { font-size: 15px; color: var(--muted); margin: .65em 0 0 }
+.doc { display: grid; grid-template-columns: 25% minmax(0, 1fr); gap: 6%; padding-bottom: 64px }
+aside nav { display: grid; gap: 14px; padding-left: 20px; border-left: 2px solid var(--line); position: sticky; top: 24px; font-size: .94rem; line-height: 1.45 }
+article h2 { margin: 1.5em 0 .65em }
+article strong { font-weight: 600; color: var(--ink) }
+article ul, article ol { padding-left: 1.4em }
+article li { margin-bottom: .75em; padding-left: .3em }
+article li::marker { color: var(--blue) }
+code { font: .9em/1.55 Consolas, monospace; background: var(--light) }
+table { border-collapse: collapse; width: 100%; margin: 1.35em 0; table-layout: fixed; font-size: 1rem }
+th, td { text-align: left; vertical-align: top; border-bottom: 1px solid var(--line); padding: 12px 14px }
+th { background: var(--light); color: var(--ink); font-weight: 600 }
+th:first-child { width: 35% }
+@media (max-width: 900px) {
+  .hero, .google, .doc { grid-template-columns: minmax(0, 1fr); gap: 32px }
+  .wrap { max-width: 700px }
+  .hero h1 span { font-size: 1.6rem }
+  .hero .note, .google h2 { max-width: none }
+  aside nav { position: static; gap: 10px }
+  .heading { padding-block: 36px 26px }
+  .google { padding-block: 36px }
+}
+@media (max-width: 700px) {
+  body { font-size: 16px }
+  .bar, header .bar nav { flex-direction: column; align-items: start }
+  .bar { padding-block: 14px; gap: 10px }
+  header .bar nav { gap: 6px }
+  .hero { padding-block: 34px 40px }
+  .hero p { font-size: 1.04rem }
+  .heading h1 { font-size: clamp(1.25rem, 6vw, 1.75rem) }
+  article h2 { font-size: 1.4rem }
+  table, tbody, tr, td { display: block }
+  thead { position: absolute; clip-path: inset(100%); width: 1px; height: 1px; overflow: hidden }
+  tr { border-bottom: 1px solid var(--line); padding: 12px 0 }
+  td { border: none; padding: 4px 0 }
+  td::before { content: attr(data-label); display: block; font-weight: 600; color: var(--muted); font-size: .85rem }
+}
